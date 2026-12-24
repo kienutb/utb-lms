@@ -85,7 +85,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv run pytest tests/test_ai_grader.py`
 
 ### `T04` — Hybrid Moodle Connector (`lms.utb.edu.vn`)
-* **Status:** `TODO`
+* **Status:** `DONE` (`codex-m1`, merged into `main`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`
 * **Owned Paths:**
