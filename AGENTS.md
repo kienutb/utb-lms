@@ -1,0 +1,62 @@
+# AGENTS.md — UTB-LMS Assistant
+
+> Hướng dẫn chung dành cho OpenAI Codex, Antigravity và mọi AI agent cùng phát triển dự án **UTB-LMS Assistant**.
+> Repository: `https://github.com/kienutb/utb-lms.git` (nhánh chính: `main`).
+
+## 1. Project Mission
+
+Xây dựng ứng dụng **Web App chạy cục bộ (local-first)** gồm Backend (`FastAPI` + `SQLite`) và Frontend (`React + Vite + TypeScript + Tailwind CSS`) tích hợp trực tiếp với **Tây Bắc LMS (`https://lms.utb.edu.vn`, nền tảng Moodle)** để:
+
+1. Đồng bộ khóa học, danh sách sinh viên (chuẩn `userid`/MSSV) và bài nộp (`file` + `onlinetext`).
+2. Ra bài tập, chỉnh sửa và nhân bản bài tập trực tiếp lên nhiều lớp học phần trên LMS.
+3. Chấm điểm bài tập LMS (nhanh theo trạng thái nộp hoặc chấm nội dung bằng AI Vision/LLM).
+4. Chấm bài tự luận giấy qua **ảnh chụp/scan** (upload máy tính hoặc chụp từ điện thoại qua QR LAN), tự OCR họ tên/MSSV để khớp sinh viên, chấm theo Rubric.
+5. Duyệt điểm thủ công (**Human-in-the-loop**) trước khi đẩy điểm & nhận xét lên Moodle, đồng thời xuất bảng điểm Excel 3 sheet (`DTP`, `DD`, `All`) chuẩn Trường Đại học Tây Bắc.
+
+## 2. Hard Safety & Data Rules
+
+- **KHÔNG BAO GIỜ** chỉnh sửa, di chuyển, xóa hoặc commit các tệp/thư mục dữ liệu gốc sau:
+  - `moodle_grader.py`
+  - `NLHDH-2252/`
+  - `Vixuly-252/`
+  - `XLTHS-2522/`
+  - Mọi file `.zip`, `.rar`, `.xlsx`, `.xls` chứa dữ liệu sinh viên thật (bao gồm `252_ICT0095_02-Bài tập lớn-19701.zip`).
+- **KHÔNG BAO GIỜ** commit `.env`, API key (Gemini/OpenAI), mật khẩu Moodle, token `wstoken`, hoặc cookie `MoodleSession`.
+- **Metadata tác giả tài liệu**: Khi tạo, xuất hoặc sửa tệp có metadata tác giả (`.xlsx`, `.docx`, `.pdf`, `.pptx`, `.odt`, `.odp`, `.ods`), **luôn đặt `creator` / `Author` và `lastModifiedBy` là `"Phan Trung Kiên"`** (trừ khi người dùng chỉ định tên khác).
+- **Nguyên tắc Human-in-the-loop**: AI grading **KHÔNG ĐƯỢC** tự động đẩy điểm lên LMS. Điểm AI chỉ được lưu dưới dạng bản nháp (`draft`); chỉ đẩy lên Moodle khi giảng viên phê duyệt và gọi endpoint `POST /api/v1/assignments/{id}/push-grades` (với `dry_run: false`).
+- **Bảo vệ PII khi test**: Trong unit/integration tests, dùng mock data giả lập (`2023a0001`, `"Nguyễn Văn A"`), không copy dữ liệu sinh viên thật vào source code hoặc snapshot test.
+
+## 3. Windows Environment & Toolchain Rules
+
+- **Shell**: Windows PowerShell 5.1 (không dùng `&&`, `||` hay lệnh POSIX như `rm -rf`, `grep`, `cat <<EOF`, `head`). Dùng `;` và PowerShell cmdlets (`Get-ChildItem`, `Select-String`, `New-Item`, `Test-Path`).
+- **Python (Backend)**:
+  - Quản lý môi trường bằng **`uv`** (`uv sync`, `uv run pytest`, `uv run uvicorn ...`).
+  - Máy hiện có `uv 0.14.0`, Python hệ thống `3.15.2` và `3.14`. Khi khởi tạo project Python trong `backend/`, **nhắm mục tiêu `>=3.12,<3.14` (ưu tiên Python `3.13` qua `uv python install 3.13` hoặc `uv venv --python 3.13`)** để các gói binary (`pymupdf`, `Pillow`, `pydantic`, `openpyxl`, `cryptography`) có sẵn prebuilt wheel ổn định, tránh lỗi compile C/C++.
+- **Node.js / Frontend**:
+  - Máy hiện có Node `v26.1.0` và npm `11.13.0`.
+  - PowerShell ExecutionPolicy chặn `npm.ps1`, vì vậy **luôn gọi `npm.cmd`** (ví dụ: `npm.cmd install`, `npm.cmd run dev`, `npm.cmd run build`, `npm.cmd run lint`).
+
+## 4. Architecture & Contract Boundaries
+
+- **Nguồn chân lý duy nhất (Single Source of Truth)**:
+  - Lộ trình & kiến trúc: `docs/PLAN.md`
+  - Hợp đồng API, DB schema & AI output JSON: `docs/API_CONTRACT.md`
+  - Bảng phân công & quyền sở hữu file song song: `docs/CODEX_TASKS.md`
+- **Ưu tiên AI Provider (bắt buộc)**:
+  - **Primary**: **Google Gemini** (`google-genai` SDK; mặc định `gemini-2.5-flash` cho OCR/chấm nhanh, `gemini-2.5-pro` cho bài tự luận phức tạp/công thức toán).
+  - **Secondary / Fallback**: **OpenAI** (`openai` SDK; `gpt-4o-mini` / `gpt-4o`).
+  - Khi `provider = "auto"` (mặc định), luôn gọi Gemini trước; chỉ fallback sang OpenAI khi Gemini lỗi mạng/rate-limit/quota hoặc người dùng chọn tường minh `provider = "openai"`.
+- **Chiến lược Hybrid Moodle Connector**:
+  - **Lớp 1 — Moodle REST API** (`/webservice/rest/server.php`): dùng để đọc khóa học, sinh viên, bài tập, bài nộp, tải file qua `pluginfile.php`, và đẩy điểm (`mod_assign_save_grade` / `mod_assign_save_grades`).
+  - **Lớp 2 — Moodle Web Session** (cookie `MoodleSession` + `sesskey`, kèm hỗ trợ Playwright SSO khi cần): bắt buộc dùng để **tạo/sửa/nhân bản bài tập (`mod_assign`)** qua `/course/modedit.php?add=assign` và làm dự phòng khi admin trường tắt Web Services.
+- **Chuẩn phản hồi API**: Mọi endpoint `/api/v1/*` phải tuân thủ envelope `{ "ok": true, "data": ... }` / `{ "ok": false, "error": { "code", "message", "details" } }` quy định trong `docs/API_CONTRACT.md`.
+
+## 5. Co-Development Workflow (Codex & Antigravity)
+
+1. Đọc `docs/PLAN.md`, `docs/API_CONTRACT.md`, và `docs/CODEX_TASKS.md` trước khi viết code.
+2. Chỉ nhận một task có trạng thái `TODO` và đã hoàn thành tất cả `Depends On` trong `docs/CODEX_TASKS.md`. Đổi trạng thái thành `IN_PROGRESS` (ghi rõ agent đang làm) trước khi sửa file.
+3. **Chỉ chỉnh sửa các file/thư mục nằm trong mục `Owned Paths` của task đó** để tránh xung đột khi Antigravity và Codex làm việc song song. Nếu cần sửa `docs/API_CONTRACT.md`, ghi đề xuất thay đổi rõ ràng trước khi code.
+4. Không tạo file tạm ngoài repo; dữ liệu runtime (SQLite, cache bài nộp, ảnh upload) lưu trong `backend/data/` hoặc `data/` (đã có trong `.gitignore`).
+5. Chạy đầy đủ `Verification Command` của task, sửa hết lỗi trước khi chuyển trạng thái task sang `DONE` và báo cáo ngắn gọn những file đã tạo/sửa + kết quả kiểm thử.
+6. **Quy ước Git branch & PR**: Tách nhánh riêng theo task từ `main` (ví dụ: `codex/t01-backend-scaffold`, `feat/t02-frontend-scaffold`). Giữ mỗi commit/PR gọn trong phạm vi `Owned Paths` của task tương ứng.
+7. Khi commit, không dùng `git add -A` nếu chưa kiểm tra `git status` đảm bảo không dính file dữ liệu sinh viên hay `.env`.
