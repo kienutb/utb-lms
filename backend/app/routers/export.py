@@ -1,10 +1,10 @@
-"""Gradebook and UTB 3-sheet Excel export endpoints."""
+"""Gradebook and official UTB 3-sheet Excel export endpoints."""
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -25,15 +25,9 @@ XLSX_MEDIA_TYPE = (
 
 
 @router.get("/courses/{course_id}/gradebook")
-def get_course_gradebook(
-    course_id: int,
-    db: DB,
-    include_ai_draft_in_dtp: bool = Query(default=False),
-) -> ApiResponse[dict]:
+def get_course_gradebook(course_id: int, db: DB) -> ApiResponse[dict]:
     try:
-        payload = get_gradebook_payload(
-            db, course_id, include_ai_draft_in_dtp=include_ai_draft_in_dtp
-        )
+        payload = get_gradebook_payload(db, course_id)
     except LookupError as exc:
         raise HTTPException(
             404, detail=ErrorDetail(code="NOT_FOUND", message=str(exc))
@@ -42,15 +36,9 @@ def get_course_gradebook(
 
 
 @router.get("/courses/{course_id}/export-utb-excel")
-def export_course_utb_excel(
-    course_id: int,
-    db: DB,
-    include_ai_draft_in_dtp: bool = Query(default=False),
-) -> Response:
+def export_course_utb_excel(course_id: int, db: DB) -> Response:
     try:
-        xlsx_bytes, shortname = export_utb_excel_bytes(
-            db, course_id, include_ai_draft_in_dtp=include_ai_draft_in_dtp
-        )
+        xlsx_bytes, shortname = export_utb_excel_bytes(db, course_id)
     except LookupError as exc:
         raise HTTPException(
             404, detail=ErrorDetail(code="NOT_FOUND", message=str(exc))

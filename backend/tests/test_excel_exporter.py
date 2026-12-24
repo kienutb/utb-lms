@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,11 @@ from app.services.excel_exporter import (
     AUTHOR_NAME,
     DTP_HEADERS,
     SHEET_NAMES,
+    _finite_decimal,
+    _resolve_submission_scores,
+    _scale_to_ten,
+    _tbdqt_excel_formula,
+    _validate_weights,
     build_gradebook_data,
     export_utb_excel_bytes,
     safe_download_filename,
@@ -107,7 +113,7 @@ def seeded_course(db_session: Session) -> Course:
         course_id=course.id,
         section_number=4,
         title="Đánh giá scale",
-        max_grade=0.0,  # Moodle scale edge case (no divide by zero)
+        max_grade=0.0,  # Moodle scale edge case (excluded from averages/TBDQT)
         category="homework",
         source="lms",
     )
@@ -243,12 +249,15 @@ def test_export_three_sheets_headers_metadata_and_formulas(
     assert ws_dtp["F8"].value == 8.0
     assert ws_dtp["G8"].value == 9.0
     assert ws_dtp["H8"].value is None
-    assert str(ws_dtp["I8"].value).startswith("=IF(COUNT(E8:H8)=0")
+    formula_i8 = str(ws_dtp["I8"].value)
+    assert formula_i8.startswith("=IF((IF(ISNUMBER(E8),0.1,0)+")
+    assert '<=0,"",ROUND(' in formula_i8
     assert "nháp AI" in (ws_dtp["J8"].value or "")
 
-    # SV2 row (row 9): unscaled assignment flagged cleanly without ZeroDivisionError
+    # SV2 row (row 9): scale 1.0/0 excluded from homework avg (keeps 6.5, not 3.75)
     assert ws_dtp["B9"].value == "2023a0002"
-    assert "chưa chuẩn thang 10" in (ws_dtp["J9"].value or "")
+    assert ws_dtp["F9"].value == 6.5
+    assert "scale" in (ws_dtp["J9"].value or "")
 
     # SV3 row (row 10): formula injection neutralized
     assert ws_dtp["C10"].value == "'=SUM(1,2)"
@@ -265,30 +274,421 @@ def test_export_three_sheets_headers_metadata_and_formulas(
     assert str(ws_dd["J8"].value) == "=ROUND(I8/4*100,1)"
     assert str(ws_dd["K8"].value) == "=ROUND(I8/4*10,2)"
 
-    # All sheet: shows AI draft score 7.5 with amber fill
+    # All sheet: shows AI draft score 7.5 with amber fill and raw scale score 1.0
     ws_all = wb["All"]
     assert ws_all["G8"].value == 7.5
     assert ws_all["G8"].fill.fgColor.rgb.endswith("FEF3C7")
     assert ws_all["E8"].fill.fgColor.rgb.endswith("DBEAFE")  # approved
     assert ws_all["F8"].fill.fgColor.rgb.endswith("DCFCE7")  # synced
+    assert ws_all["H9"].value == 1.0
+    assert "scale" in (ws_all["H7"].value or "")
 
 
-def test_include_ai_draft_in_dtp_opt_in(db_session: Session, seeded_course: Course):
-    data_default = build_gradebook_data(db_session, seeded_course.id)
-    sv1_default = data_default.rows[0]
-    assert sv1_default["midterm"] is None
-    # (0.1*7.5 + 0.2*8 + 0.2*9) / (0.1 + 0.2 + 0.2) = 4.15 / 0.5 = 8.3
-    assert sv1_default["tbdqt"] == 8.3
-    assert "nháp AI" in sv1_default["note"]
+def test_h01_moodle_scales_and_out_of_range_scores_excluded(db_session: Session):
+    course = Course(shortname="252_SCALE", fullname="Lớp kiểm tra scale", source="lms")
+    db_session.add(course)
+    db_session.flush()
 
-    data_with_draft = build_gradebook_data(
-        db_session, seeded_course.id, include_ai_draft_in_dtp=True
+    sv = Student(
+        course_id=course.id,
+        mssv="2023a0101",
+        full_name="Nguyễn Văn B",
+        normalized_name="nguyen van b",
     )
-    sv1_draft = data_with_draft.rows[0]
-    assert sv1_draft["midterm"] == 7.5
-    assert sv1_draft["note"] == ""
-    # 0.1*7.5 + 0.2*8 + 0.2*9 + 0.5*7.5 = 0.75 + 1.6 + 1.8 + 3.75 = 7.9
-    assert sv1_draft["tbdqt"] == 7.9
+    a_ok = Assignment(
+        course_id=course.id,
+        section_number=1,
+        title="BT chuẩn",
+        max_grade=10.0,
+        category="homework",
+        source="lms",
+    )
+    a_zero = Assignment(
+        course_id=course.id,
+        section_number=2,
+        title="Scale 0",
+        max_grade=0.0,
+        category="homework",
+        source="lms",
+    )
+    a_neg = Assignment(
+        course_id=course.id,
+        section_number=3,
+        title="Scale -2",
+        max_grade=-2.0,
+        category="homework",
+        source="lms",
+    )
+    a_high = Assignment(
+        course_id=course.id,
+        section_number=4,
+        title="Ngoài thang cao",
+        max_grade=10.0,
+        category="homework",
+        source="lms",
+    )
+    a_low = Assignment(
+        course_id=course.id,
+        section_number=5,
+        title="Ngoài thang âm",
+        max_grade=10.0,
+        category="homework",
+        source="lms",
+    )
+    db_session.add_all([sv, a_ok, a_zero, a_neg, a_high, a_low])
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            Submission(
+                assignment_id=a_ok.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=6.5,
+                grade_status="approved",
+            ),
+            Submission(
+                assignment_id=a_zero.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=1.0,
+                grade_status="approved",
+            ),
+            Submission(
+                assignment_id=a_neg.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=25.0,
+                grade_status="approved",
+            ),
+            Submission(
+                assignment_id=a_high.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=12.0,
+                grade_status="approved",
+            ),
+            Submission(
+                assignment_id=a_low.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=-1.0,
+                grade_status="approved",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    data = build_gradebook_data(db_session, course.id)
+    row = data.rows[0]
+    assert row["homework"] == 6.5
+    assert row["tbdqt"] is not None and row["tbdqt"] <= 10.0
+    assert row["scores"][str(a_zero.id)] == 1.0
+    assert row["scores"][str(a_neg.id)] == 25.0
+    assert "scale" in row["note"]
+    assert "ngoài thang" in row["note"]
+
+    xlsx_bytes, _ = export_utb_excel_bytes(db_session, course.id)
+    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    assert wb["DTP"]["F8"].value == 6.5
+    assert wb["All"]["F8"].value == 1.0
+    assert wb["All"]["G8"].value == 25.0
+    assert "scale" in (wb["All"]["F7"].value or "")
+    assert "scale" in (wb["All"]["G7"].value or "")
+
+    # Direct helper checks for non-finite values (SQLite coerces NaN to NULL)
+    assert _finite_decimal(float("nan")) is None
+    assert _finite_decimal(float("inf")) is None
+    assert _finite_decimal(float("-inf")) is None
+    assert _finite_decimal(True) is None
+    assert _scale_to_ten(Decimal(5), float("nan")) == (None, "unscaled")
+    assert _scale_to_ten(Decimal(5), float("inf")) == (None, "unscaled")
+    assert _scale_to_ten(Decimal(5), None) == (None, "unscaled")
+    assert _scale_to_ten(Decimal(11), 10) == (None, "out_of_range")
+    assert _scale_to_ten(Decimal("-0.5"), 10) == (None, "out_of_range")
+
+
+def test_h02_human_in_the_loop_blocks_ai_draft_even_with_query_param(
+    db_session: Session, seeded_course: Course
+):
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(app)
+
+        for suffix in ("", "?include_ai_draft_in_dtp=true"):
+            gb = client.get(f"/api/v1/courses/{seeded_course.id}/gradebook{suffix}")
+            assert gb.status_code == 200
+            sv1 = gb.json()["data"]["rows"][0]
+            assert sv1["midterm"] is None
+            # (0.1*7.5 + 0.2*8 + 0.2*9) / (0.1 + 0.2 + 0.2) = 4.15 / 0.5 = 8.3
+            assert sv1["tbdqt"] == 8.3
+            assert "Có bài nháp AI chưa duyệt" in sv1["note"]
+
+            res = client.get(
+                f"/api/v1/courses/{seeded_course.id}/export-utb-excel{suffix}"
+            )
+            assert res.status_code == 200
+            wb = load_workbook(io.BytesIO(res.content), data_only=False)
+            assert wb["DTP"]["H8"].value is None
+            assert "Có bài nháp AI chưa duyệt" in (wb["DTP"]["J8"].value or "")
+            assert wb["All"]["G8"].value == 7.5
+            assert wb["All"]["G8"].fill.fgColor.rgb.endswith("FEF3C7")
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_h03_stale_ai_result_after_reset_and_unapproved_final_vs_lms(
+    db_session: Session,
+):
+    course = Course(shortname="252_H03", fullname="Lớp kiểm tra reset", source="lms")
+    db_session.add(course)
+    db_session.flush()
+
+    sv_a = Student(course_id=course.id, mssv="2023a0201", full_name="SV A", normalized_name="sv a")
+    sv_b = Student(course_id=course.id, mssv="2023a0202", full_name="SV B", normalized_name="sv b")
+    sv_c = Student(course_id=course.id, mssv="2023a0203", full_name="SV C", normalized_name="sv c")
+    sv_d = Student(course_id=course.id, mssv="2023a0204", full_name="SV D", normalized_name="sv d")
+    assign = Assignment(
+        course_id=course.id,
+        section_number=1,
+        title="BT H03",
+        max_grade=10.0,
+        category="homework",
+        source="lms",
+    )
+    db_session.add_all([sv_a, sv_b, sv_c, sv_d, assign])
+    db_session.flush()
+
+    # Case A: reset to ungraded by T06, stale AIGradeResult still exists
+    sub_a = Submission(
+        assignment_id=assign.id,
+        student_id=sv_a.id,
+        submission_type="file",
+        status="submitted",
+        final_grade=None,
+        lms_current_grade=None,
+        grade_status="ungraded",
+    )
+    # Case B: ai_draft with final_grade=9 and valid lms_current_grade=6
+    sub_b = Submission(
+        assignment_id=assign.id,
+        student_id=sv_b.id,
+        submission_type="file",
+        status="submitted",
+        final_grade=9.0,
+        lms_current_grade=6.0,
+        grade_status="ai_draft",
+    )
+    # Case C: ungraded with leftover final_grade=9 and valid lms_current_grade=6
+    sub_c = Submission(
+        assignment_id=assign.id,
+        student_id=sv_c.id,
+        submission_type="file",
+        status="submitted",
+        final_grade=9.0,
+        lms_current_grade=6.0,
+        grade_status="ungraded",
+    )
+    # Case D: older approved attempt superseded by newer ungraded attempt with stale AI
+    sub_d0 = Submission(
+        assignment_id=assign.id,
+        student_id=sv_d.id,
+        attempt_number=0,
+        submission_type="file",
+        status="submitted",
+        final_grade=4.0,
+        grade_status="approved",
+    )
+    sub_d1 = Submission(
+        assignment_id=assign.id,
+        student_id=sv_d.id,
+        attempt_number=1,
+        submission_type="file",
+        status="submitted",
+        final_grade=None,
+        lms_current_grade=None,
+        grade_status="ungraded",
+    )
+    db_session.add_all([sub_a, sub_b, sub_c, sub_d0, sub_d1])
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            AIGradeResult(
+                submission_id=sub_a.id,
+                provider_used="gemini",
+                model_used="gemini-2.5-flash",
+                criteria_scores_json="[]",
+                raw_total=7.5,
+                rounded_total=7.5,
+            ),
+            AIGradeResult(
+                submission_id=sub_d1.id,
+                provider_used="gemini",
+                model_used="gemini-2.5-flash",
+                criteria_scores_json="[]",
+                raw_total=8.5,
+                rounded_total=8.5,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    data = build_gradebook_data(db_session, course.id)
+    by_mssv = {r["student"]["mssv"]: r for r in data.rows}
+    key = str(assign.id)
+
+    # Case A
+    assert by_mssv["2023a0201"]["scores"][key] is None
+    assert by_mssv["2023a0201"]["official_scores"][key] is None
+    assert by_mssv["2023a0201"]["homework"] is None
+    assert "nháp AI" not in by_mssv["2023a0201"]["note"]
+
+    # Case B: draft displays 9.0, official keeps LMS 6.0
+    assert by_mssv["2023a0202"]["scores"][key] == 9.0
+    assert by_mssv["2023a0202"]["official_scores"][key] == 6.0
+    assert by_mssv["2023a0202"]["homework"] == 6.0
+    assert "nháp AI" in by_mssv["2023a0202"]["note"]
+
+    # Case C: unapproved final_grade does not mask LMS 6.0
+    assert by_mssv["2023a0203"]["scores"][key] == 6.0
+    assert by_mssv["2023a0203"]["official_scores"][key] == 6.0
+    assert by_mssv["2023a0203"]["homework"] == 6.0
+    assert "nháp AI" not in by_mssv["2023a0203"]["note"]
+
+    # Case D: latest ungraded attempt wins without leaking stale AI 8.5 or old 4.0
+    assert by_mssv["2023a0204"]["scores"][key] is None
+    assert by_mssv["2023a0204"]["official_scores"][key] is None
+    assert by_mssv["2023a0204"]["homework"] is None
+
+    # Direct helper check with non-finite final_grade falling back to LMS
+    sub_nf = Submission(
+        final_grade=float("nan"),
+        lms_current_grade=6.25,
+        grade_status="approved",
+    )
+    disp, off, status, is_draft = _resolve_submission_scores(sub_nf, None)
+    assert disp == Decimal("6.25") and off == Decimal("6.25")
+    assert status == "approved" and is_draft is False
+
+
+def test_m01_decimal_round_half_up_matches_excel_round(db_session: Session):
+    course = Course(shortname="252_M01", fullname="Lớp kiểm tra làm tròn", source="lms")
+    db_session.add(course)
+    db_session.flush()
+
+    sv = Student(
+        course_id=course.id,
+        mssv="2023a0301",
+        full_name="Nguyễn Văn C",
+        normalized_name="nguyen van c",
+    )
+    a_cc = Assignment(
+        course_id=course.id, section_number=1, title="CC", max_grade=10.0, category="attendance", source="lms"
+    )
+    a_hw = Assignment(
+        course_id=course.id, section_number=2, title="BT", max_grade=10.0, category="homework", source="lms"
+    )
+    a_grp = Assignment(
+        course_id=course.id, section_number=3, title="BTN", max_grade=10.0, category="group", source="lms"
+    )
+    a_mid = Assignment(
+        course_id=course.id, section_number=4, title="GK", max_grade=10.0, category="midterm", source="lms"
+    )
+    db_session.add_all([sv, a_cc, a_hw, a_grp, a_mid])
+    db_session.flush()
+
+    for assign, score in ((a_cc, 7.50), (a_hw, 8.00), (a_grp, 9.00), (a_mid, 7.13)):
+        db_session.add(
+            Submission(
+                assignment_id=assign.id,
+                student_id=sv.id,
+                submission_type="file",
+                status="submitted",
+                final_grade=score,
+                grade_status="approved",
+            )
+        )
+    db_session.commit()
+
+    # Exact weighted sum: 7.50*0.1 + 8.00*0.2 + 9.00*0.2 + 7.13*0.5 = 7.715 -> 7.72 (ROUND_HALF_UP)
+    data = build_gradebook_data(db_session, course.id)
+    assert data.rows[0]["tbdqt"] == 7.72
+
+    xlsx_bytes, _ = export_utb_excel_bytes(db_session, course.id)
+    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    assert wb["All"]["M8"].value == 7.72
+    assert "ROUND(" in str(wb["DTP"]["I8"].value)
+
+
+def test_m02_partial_weights_no_div_zero_and_weight_validation(db_session: Session):
+    course = Course(shortname="252_M02", fullname="Lớp kiểm tra trọng số", source="lms")
+    db_session.add(course)
+    db_session.flush()
+
+    sv = Student(
+        course_id=course.id,
+        mssv="2023a0401",
+        full_name="Nguyễn Văn D",
+        normalized_name="nguyen van d",
+    )
+    a_hw = Assignment(
+        course_id=course.id,
+        section_number=1,
+        title="BT",
+        max_grade=10.0,
+        category="homework",
+        source="lms",
+    )
+    db_session.add_all([sv, a_hw])
+    db_session.flush()
+    db_session.add(
+        Submission(
+            assignment_id=a_hw.id,
+            student_id=sv.id,
+            submission_type="file",
+            status="submitted",
+            final_grade=8.0,
+            grade_status="approved",
+        )
+    )
+    db_session.commit()
+
+    # Only midterm has weight; student only has homework -> tbdqt is None & Excel avoids #DIV/0!
+    partial = {"midterm": 1.0}
+    data = build_gradebook_data(db_session, course.id, weights=partial)
+    assert data.rows[0]["homework"] == 8.0
+    assert data.rows[0]["midterm"] is None
+    assert data.rows[0]["tbdqt"] is None
+
+    xlsx_bytes, _ = export_utb_excel_bytes(db_session, course.id, weights=partial)
+    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    expected_formula = (
+        '=IF((IF(ISNUMBER(H8),1,0))<=0,"",'
+        'ROUND((IF(ISNUMBER(H8),H8*1,0))/(IF(ISNUMBER(H8),1,0)),2))'
+    )
+    assert wb["DTP"]["I8"].value == expected_formula
+    assert _tbdqt_excel_formula(8, _validate_weights(partial)) == expected_formula
+
+    for bad_weights in (
+        {"midterm": -0.5},
+        {"midterm": float("nan")},
+        {"midterm": float("inf")},
+        {"midterm": 0},
+        {"attendance": 0.0, "homework": 0.0},
+        {"unknown": 1.0},
+        {"midterm": True},
+    ):
+        with pytest.raises(ValueError):
+            _validate_weights(bad_weights)
 
 
 def test_empty_course_exports_cleanly(db_session: Session):

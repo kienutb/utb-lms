@@ -8,9 +8,13 @@ Generates official Tay Bac University workbook layout with:
 Safety guarantees:
 - Mandatory workbook author metadata: `Phan Trung Kien`
 - Formula-injection sanitization on every untrusted text cell
-- Zero division guard for Moodle scales (`max_grade <= 0`)
-- Official `DTP` summary excludes unapproved `ai_draft` grades by default
-  (Human-in-the-loop) and flags them in `GHI CHU`.
+- Moodle scales (`max_grade <= 0`) and out-of-range scores excluded from
+  official component averages and `TBDQT` (still visible on `All` with warning)
+- Strict Human-in-the-loop: official `DTP` and `TBDQT` never include unapproved
+  `ai_draft` grades, and stale `AIGradeResult` rows on `ungraded` submissions
+  are ignored
+- Exact `Decimal` + `ROUND_HALF_UP` rounding aligned with Excel `ROUND(..., 2)`
+- Zero-division-proof `TBDQT` Excel formula checking active denominator directly
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote
 
@@ -36,11 +41,12 @@ AUTHOR_NAME = "Phan Trung Kiên"
 SHEET_NAMES = ("DTP", "DD", "All")
 FONT_NAME = "Times New Roman"
 
-DEFAULT_WEIGHTS: dict[str, float] = {
-    "attendance": 0.1,
-    "homework": 0.2,
-    "group": 0.2,
-    "midterm": 0.5,
+WEIGHT_KEYS: tuple[str, ...] = ("attendance", "homework", "group", "midterm")
+DEFAULT_WEIGHTS: dict[str, Decimal] = {
+    "attendance": Decimal("0.1"),
+    "homework": Decimal("0.2"),
+    "group": Decimal("0.2"),
+    "midterm": Decimal("0.5"),
 }
 
 DTP_HEADERS: tuple[str, ...] = (
@@ -56,6 +62,9 @@ DTP_HEADERS: tuple[str, ...] = (
     "GHI CHÚ",
 )
 
+_TEN = Decimal(10)
+_ZERO = Decimal(0)
+_Q2 = Decimal("0.01")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -69,7 +78,6 @@ _CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=
 _HEADER_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_MED_BOTTOM)
 
 _HEADER_FILL = PatternFill("solid", fgColor="1E3A5F")
-_SUBHEADER_FILL = PatternFill("solid", fgColor="E2E8F0")
 _ZEBRA_FILL = PatternFill("solid", fgColor="F8FAFC")
 _TOTAL_FILL = PatternFill("solid", fgColor="EFF6FF")
 
@@ -86,7 +94,7 @@ class GradebookData:
     assignments: list[Assignment]
     students: list[Student]
     rows: list[dict[str, Any]]
-    weights: dict[str, float]
+    weights: dict[str, Decimal]
 
 
 def sanitize_excel_text(value: Any) -> str:
@@ -122,43 +130,84 @@ def content_disposition_attachment(shortname: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"
 
 
-def _finite_number(value: float | None) -> float | None:
-    if value is None:
+def _finite_decimal(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        return _ZERO if value == _ZERO else value
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        dec = Decimal(str(value))
+        return _ZERO if dec == _ZERO else dec
     try:
-        num = float(value)
-    except (TypeError, ValueError):
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
         return None
-    return num if math.isfinite(num) else None
+    if not dec.is_finite():
+        return None
+    return _ZERO if dec == _ZERO else dec
 
 
-def _scale_to_ten(score: float | None, max_grade: float | None) -> float | None:
-    num = _finite_number(score)
-    if num is None:
-        return None
-    cap = _finite_number(max_grade)
-    if cap is None or cap <= 0:
-        # Guard Moodle non-numeric/scale assignments where max_grade <= 0.
-        return round(num, 2)
-    if cap == 10.0:
-        return round(num, 2)
-    return round((num / cap) * 10.0, 2)
+def _round_half_up(value: Decimal, quantum: Decimal = _Q2) -> Decimal:
+    rounded = value.quantize(quantum, rounding=ROUND_HALF_UP)
+    return _ZERO if rounded == _ZERO else rounded
+
+
+def _to_float_or_none(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _format_decimal_literal(value: Decimal) -> str:
+    normalized = value.normalize()
+    text = format(normalized, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _scale_to_ten(
+    score: Decimal | None,
+    max_grade: Any,
+) -> tuple[Decimal | None, str | None]:
+    """Scale a valid score in `[0, max_grade]` onto the 10-point scale (H01, M01).
+
+    Returns `(scaled_score, issue)` where `issue` is:
+    - `"unscaled"` when `max_grade` is missing, non-finite, or `<= 0` (Moodle scale)
+    - `"out_of_range"` when `score < 0` or `score > max_grade`
+    - `None` when successfully scaled
+    """
+    if score is None:
+        return None, None
+    cap = _finite_decimal(max_grade)
+    if cap is None or cap <= _ZERO:
+        return None, "unscaled"
+    if score < _ZERO or score > cap:
+        return None, "out_of_range"
+    if cap == _TEN:
+        return _round_half_up(score), None
+    return _round_half_up((score / cap) * _TEN), None
 
 
 def _compute_weighted_tbdqt(
-    components: dict[str, float | None],
-    weights: dict[str, float],
-) -> float | None:
-    numerator = 0.0
-    denominator = 0.0
-    for key, weight in weights.items():
+    components: dict[str, Decimal | None],
+    weights: dict[str, Decimal],
+) -> Decimal | None:
+    numerator = _ZERO
+    denominator = _ZERO
+    for key in WEIGHT_KEYS:
         val = components.get(key)
-        if val is not None and weight > 0:
+        weight = weights[key]
+        if val is not None and weight > _ZERO:
             numerator += val * weight
             denominator += weight
-    if denominator <= 0:
+    if denominator <= _ZERO:
         return None
-    return round(numerator / denominator, 2)
+    return _round_half_up(numerator / denominator)
 
 
 def _serialize_course(course: Course) -> dict[str, Any]:
@@ -216,24 +265,79 @@ def _serialize_assignment(assignment: Assignment) -> dict[str, Any]:
     }
 
 
-def _validate_weights(weights: dict[str, float] | None) -> dict[str, float]:
-    resolved = dict(DEFAULT_WEIGHTS if weights is None else weights)
-    for key in DEFAULT_WEIGHTS:
-        val = float(resolved.get(key, 0.0))
-        if not math.isfinite(val) or val < 0:
+def _validate_weights(
+    weights: dict[str, float | int | Decimal] | None,
+) -> dict[str, Decimal]:
+    if weights is None:
+        return dict(DEFAULT_WEIGHTS)
+    if not isinstance(weights, dict):
+        raise TypeError("Cấu hình trọng số TBĐQT phải là dictionary.")
+    unknown = sorted(set(weights.keys()) - set(WEIGHT_KEYS))
+    if unknown:
+        raise ValueError(f"Tên trọng số TBĐQT không hợp lệ: {', '.join(unknown)}.")
+    resolved: dict[str, Decimal] = {}
+    for key in WEIGHT_KEYS:
+        if key not in weights:
+            resolved[key] = _ZERO
+            continue
+        dec = _finite_decimal(weights[key])
+        if dec is None or dec < _ZERO:
             raise ValueError(f"Trọng số không hợp lệ cho '{key}'.")
-        resolved[key] = val
-    if sum(resolved.values()) <= 0:
+        resolved[key] = dec
+    if sum(resolved.values(), _ZERO) <= _ZERO:
         raise ValueError("Tổng trọng số TBĐQT phải lớn hơn 0.")
     return resolved
+
+
+def _resolve_submission_scores(
+    sub: Submission | None,
+    ai_res: AIGradeResult | None,
+) -> tuple[Decimal | None, Decimal | None, str, bool]:
+    """Return `(display_score, official_score, grade_status, has_pending_ai_draft)` (H02, H03).
+
+    - `official_score` is strictly for official DTP/TBĐQT:
+      1. `final_grade` ONLY when `grade_status in ("approved", "synced")`
+      2. fallback to valid `lms_current_grade`
+      Unapproved `final_grade` or `ai_draft` never enters `official_score` or masks
+      a valid `lms_current_grade`.
+    - `display_score` is for `All` and the gradebook API preview:
+      - When `grade_status == "ai_draft"`: shows `final_grade` (if present), else
+        latest `AIGradeResult.rounded_total`, else `official_score`.
+      - When `grade_status != "ai_draft"` (e.g. reset to `"ungraded"` by T06):
+        never leaks stale `AIGradeResult` rows; returns `official_score`.
+    """
+    if sub is None:
+        return None, None, "ungraded", False
+
+    grade_status = sub.grade_status or "ungraded"
+    final_val = _finite_decimal(sub.final_grade)
+    lms_val = _finite_decimal(sub.lms_current_grade)
+    ai_val = _finite_decimal(ai_res.rounded_total) if ai_res is not None else None
+
+    if grade_status in _OFFICIAL_GRADE_STATUSES and final_val is not None:
+        official_score: Decimal | None = final_val
+    elif lms_val is not None:
+        official_score = lms_val
+    else:
+        official_score = None
+
+    if grade_status == "ai_draft":
+        if final_val is not None:
+            display_score: Decimal | None = final_val
+        elif ai_val is not None:
+            display_score = ai_val
+        else:
+            display_score = official_score
+        return display_score, official_score, grade_status, True
+
+    return official_score, official_score, grade_status, False
 
 
 def build_gradebook_data(
     db: Session,
     course_id: int,
     *,
-    weights: dict[str, float] | None = None,
-    include_ai_draft_in_dtp: bool = False,
+    weights: dict[str, float | int | Decimal] | None = None,
 ) -> GradebookData:
     """Query course data and build normalized student × assignment matrix."""
     course = db.get(Course, course_id)
@@ -297,7 +401,7 @@ def build_gradebook_data(
         official_scores: dict[str, float | None] = {}
         statuses: dict[str, str] = {}
         submitted_flags: dict[str, int] = {}
-        buckets: dict[str, list[float]] = {
+        buckets: dict[str, list[Decimal]] = {
             "attendance": [],
             "homework": [],
             "group": [],
@@ -305,6 +409,7 @@ def build_gradebook_data(
         }
         has_pending_ai_draft = False
         unscaled_count = 0
+        out_of_range_count = 0
         total_submitted = 0
 
         for assign in assignments:
@@ -314,82 +419,86 @@ def build_gradebook_data(
             submitted_flags[key] = is_submitted
             total_submitted += is_submitted
 
-            grade_status = (sub.grade_status or "ungraded") if sub else "ungraded"
+            ai_res = latest_ai_results.get(sub.id) if sub is not None else None
+            display_dec, official_dec, grade_status, is_draft = (
+                _resolve_submission_scores(sub, ai_res)
+            )
+            if is_draft:
+                has_pending_ai_draft = True
+
             statuses[key] = grade_status
+            scores[key] = _to_float_or_none(display_dec)
+            official_scores[key] = _to_float_or_none(official_dec)
 
-            display_score: float | None = None
-            official_score: float | None = None
-            if sub is not None:
-                final_val = _finite_number(sub.final_grade)
-                lms_val = _finite_number(sub.lms_current_grade)
-                ai_res = latest_ai_results.get(sub.id)
-                ai_val = _finite_number(ai_res.rounded_total) if ai_res else None
-
-                if final_val is not None:
-                    display_score = final_val
-                    if grade_status in _OFFICIAL_GRADE_STATUSES or include_ai_draft_in_dtp:
-                        official_score = final_val
-                elif lms_val is not None:
-                    display_score = lms_val
-                    official_score = lms_val
-                elif ai_val is not None:
-                    display_score = ai_val
-                    if include_ai_draft_in_dtp:
-                        official_score = ai_val
-
-                if grade_status == "ai_draft":
-                    has_pending_ai_draft = True
-
-            scores[key] = display_score
-            official_scores[key] = official_score
-
-            if official_score is not None:
-                scaled = _scale_to_ten(official_score, assign.max_grade)
-                if assign.max_grade is None or assign.max_grade <= 0:
+            if official_dec is not None:
+                scaled, issue = _scale_to_ten(official_dec, assign.max_grade)
+                if issue == "unscaled":
                     unscaled_count += 1
-                cat = (assign.category or "homework").lower()
-                if cat == "essay_photo":
-                    cat = "midterm"
-                if cat in buckets and scaled is not None:
-                    buckets[cat].append(scaled)
+                elif issue == "out_of_range":
+                    out_of_range_count += 1
+                elif scaled is not None:
+                    cat = (assign.category or "homework").lower()
+                    if cat == "essay_photo":
+                        cat = "midterm"
+                    if cat in buckets:
+                        buckets[cat].append(scaled)
+            elif display_dec is not None:
+                # Flag scale / out-of-range issues on visible draft scores as well.
+                _, issue = _scale_to_ten(display_dec, assign.max_grade)
+                if issue == "unscaled":
+                    unscaled_count += 1
+                elif issue == "out_of_range":
+                    out_of_range_count += 1
 
-        attendance_score: float | None
+        attendance_dec: Decimal | None
         if buckets["attendance"]:
-            attendance_score = round(sum(buckets["attendance"]) / len(buckets["attendance"]), 2)
+            attendance_dec = _round_half_up(
+                sum(buckets["attendance"], _ZERO) / Decimal(len(buckets["attendance"]))
+            )
         elif assignments:
-            attendance_score = round((total_submitted / len(assignments)) * 10.0, 2)
+            attendance_dec = _round_half_up(
+                (Decimal(total_submitted) / Decimal(len(assignments))) * _TEN
+            )
         else:
-            attendance_score = None
+            attendance_dec = None
 
-        homework_score = (
-            round(sum(buckets["homework"]) / len(buckets["homework"]), 2)
+        homework_dec = (
+            _round_half_up(
+                sum(buckets["homework"], _ZERO) / Decimal(len(buckets["homework"]))
+            )
             if buckets["homework"]
             else None
         )
-        group_score = (
-            round(sum(buckets["group"]) / len(buckets["group"]), 2)
+        group_dec = (
+            _round_half_up(
+                sum(buckets["group"], _ZERO) / Decimal(len(buckets["group"]))
+            )
             if buckets["group"]
             else None
         )
-        midterm_score = (
-            round(sum(buckets["midterm"]) / len(buckets["midterm"]), 2)
+        midterm_dec = (
+            _round_half_up(
+                sum(buckets["midterm"], _ZERO) / Decimal(len(buckets["midterm"]))
+            )
             if buckets["midterm"]
             else None
         )
 
         components = {
-            "attendance": attendance_score,
-            "homework": homework_score,
-            "group": group_score,
-            "midterm": midterm_score,
+            "attendance": attendance_dec,
+            "homework": homework_dec,
+            "group": group_dec,
+            "midterm": midterm_dec,
         }
-        tbdqt = _compute_weighted_tbdqt(components, active_weights)
+        tbdqt_dec = _compute_weighted_tbdqt(components, active_weights)
 
         notes: list[str] = []
-        if has_pending_ai_draft and not include_ai_draft_in_dtp:
+        if has_pending_ai_draft:
             notes.append("Có bài nháp AI chưa duyệt")
         if unscaled_count:
-            notes.append("Có bài chưa chuẩn thang 10")
+            notes.append("Có bài scale chưa quy đổi thang 10 (không tính vào TBĐQT)")
+        if out_of_range_count:
+            notes.append("Có bài điểm ngoài thang (không tính vào TBĐQT)")
 
         rows.append(
             {
@@ -400,11 +509,11 @@ def build_gradebook_data(
                 "submitted_flags": submitted_flags,
                 "total_submitted": total_submitted,
                 "total_assignments": len(assignments),
-                "attendance": attendance_score,
-                "homework": homework_score,
-                "group": group_score,
-                "midterm": midterm_score,
-                "tbdqt": tbdqt,
+                "attendance": _to_float_or_none(attendance_dec),
+                "homework": _to_float_or_none(homework_dec),
+                "group": _to_float_or_none(group_dec),
+                "midterm": _to_float_or_none(midterm_dec),
+                "tbdqt": _to_float_or_none(tbdqt_dec),
                 "note": "; ".join(notes),
             }
         )
@@ -422,21 +531,25 @@ def get_gradebook_payload(
     db: Session,
     course_id: int,
     *,
-    include_ai_draft_in_dtp: bool = False,
+    weights: dict[str, float | int | Decimal] | None = None,
 ) -> dict[str, Any]:
     """Return JSON payload matching frontend `GradebookResponse`."""
-    data = build_gradebook_data(
-        db, course_id, include_ai_draft_in_dtp=include_ai_draft_in_dtp
-    )
+    data = build_gradebook_data(db, course_id, weights=weights)
     return {
         "course": _serialize_course(data.course),
         "assignments": [_serialize_assignment(a) for a in data.assignments],
         "rows": data.rows,
-        "weights": data.weights,
+        "weights": {k: float(v) for k, v in data.weights.items()},
     }
 
 
-def _apply_font(size: int = 11, *, bold: bool = False, italic: bool = False, color: str = "0F172A") -> Font:
+def _apply_font(
+    size: int = 11,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+    color: str = "0F172A",
+) -> Font:
     return Font(name=FONT_NAME, size=size, bold=bold, italic=italic, color=color)
 
 
@@ -487,24 +600,25 @@ def _write_utb_banner(ws, course: Course, total_cols: int, title_text: str) -> i
     return 7
 
 
-def _tbdqt_excel_formula(row_idx: int, weights: dict[str, float]) -> str:
-    w_cc = weights["attendance"]
-    w_bt = weights["homework"]
-    w_btn = weights["group"]
-    w_gk = weights["midterm"]
-    num = (
-        f"IF(ISNUMBER(E{row_idx}),E{row_idx}*{w_cc},0)+"
-        f"IF(ISNUMBER(F{row_idx}),F{row_idx}*{w_bt},0)+"
-        f"IF(ISNUMBER(G{row_idx}),G{row_idx}*{w_btn},0)+"
-        f"IF(ISNUMBER(H{row_idx}),H{row_idx}*{w_gk},0)"
+def _tbdqt_excel_formula(row_idx: int, weights: dict[str, Decimal]) -> str:
+    """Build division-by-zero-safe Excel formula checking active denominator directly (M02)."""
+    col_map = (
+        ("attendance", "E"),
+        ("homework", "F"),
+        ("group", "G"),
+        ("midterm", "H"),
     )
-    den = (
-        f"IF(ISNUMBER(E{row_idx}),{w_cc},0)+"
-        f"IF(ISNUMBER(F{row_idx}),{w_bt},0)+"
-        f"IF(ISNUMBER(G{row_idx}),{w_btn},0)+"
-        f"IF(ISNUMBER(H{row_idx}),{w_gk},0)"
-    )
-    return f'=IF(COUNT(E{row_idx}:H{row_idx})=0,"",ROUND(({num})/({den}),2))'
+    num_terms: list[str] = []
+    den_terms: list[str] = []
+    for key, col in col_map:
+        weight = weights[key]
+        if weight > _ZERO:
+            w_lit = _format_decimal_literal(weight)
+            num_terms.append(f"IF(ISNUMBER({col}{row_idx}),{col}{row_idx}*{w_lit},0)")
+            den_terms.append(f"IF(ISNUMBER({col}{row_idx}),{w_lit},0)")
+    num = "+".join(num_terms)
+    den = "+".join(den_terms)
+    return f'=IF(({den})<=0,"",ROUND(({num})/({den}),2))'
 
 
 def _write_dtp_sheet(ws, data: GradebookData) -> None:
@@ -602,7 +716,7 @@ def _write_dtp_sheet(ws, data: GradebookData) -> None:
     author_cell.font = _apply_font(11, bold=True)
     author_cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    widths = [6, 14, 28, 16, 12, 12, 14, 12, 12, 28]
+    widths = [6, 14, 28, 16, 12, 12, 14, 12, 12, 34]
     for idx, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
     ws.freeze_panes = f"A{start_data_row}"
@@ -703,12 +817,17 @@ def _write_dd_sheet(ws, data: GradebookData) -> None:
 
 def _write_all_sheet(ws, data: GradebookData) -> None:
     _setup_print_page(ws)
-    assign_headers = [
-        f"{sanitize_excel_text(a.title)}\n({a.category or 'homework'}, /{a.max_grade:g})"
-        if (a.max_grade is not None and a.max_grade > 0)
-        else f"{sanitize_excel_text(a.title)}\n({a.category or 'homework'}, scale)"
-        for a in data.assignments
-    ]
+    assign_headers: list[str] = []
+    for a in data.assignments:
+        cap = _finite_decimal(a.max_grade)
+        if cap is not None and cap > _ZERO:
+            assign_headers.append(
+                f"{sanitize_excel_text(a.title)}\n({a.category or 'homework'}, /{_format_decimal_literal(cap)})"
+            )
+        else:
+            assign_headers.append(
+                f"{sanitize_excel_text(a.title)}\n({a.category or 'homework'}, scale)"
+            )
     headers = [
         "STT",
         "MÃ SV",
@@ -733,7 +852,6 @@ def _write_all_sheet(ws, data: GradebookData) -> None:
         cell.border = _HEADER_BORDER
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-    # Legend strip right above data? Put legend row cleanly below banner is nicer; keep header contiguous.
     start_data_row = header_row + 1
     first_assign_col = 5
     summary_start = first_assign_col + len(data.assignments)
@@ -822,7 +940,7 @@ def _write_all_sheet(ws, data: GradebookData) -> None:
     ws.column_dimensions["D"].width = 16
     for offset in range(len(data.assignments)):
         ws.column_dimensions[get_column_letter(first_assign_col + offset)].width = 16
-    for offset, width in enumerate((12, 12, 12, 12, 12, 28)):
+    for offset, width in enumerate((12, 12, 12, 12, 12, 34)):
         ws.column_dimensions[get_column_letter(summary_start + offset)].width = width
     ws.freeze_panes = f"E{start_data_row}"
 
@@ -831,16 +949,10 @@ def export_utb_excel_bytes(
     db: Session,
     course_id: int,
     *,
-    weights: dict[str, float] | None = None,
-    include_ai_draft_in_dtp: bool = False,
+    weights: dict[str, float | int | Decimal] | None = None,
 ) -> tuple[bytes, str]:
-    """Generate UTB 3-sheet `.xlsx` workbook bytes and safe course shortname."""
-    data = build_gradebook_data(
-        db,
-        course_id,
-        weights=weights,
-        include_ai_draft_in_dtp=include_ai_draft_in_dtp,
-    )
+    """Generate official UTB 3-sheet `.xlsx` workbook bytes and course shortname."""
+    data = build_gradebook_data(db, course_id, weights=weights)
 
     wb = Workbook()
     # Mandatory author metadata per AGENTS.md and T17 acceptance criteria
