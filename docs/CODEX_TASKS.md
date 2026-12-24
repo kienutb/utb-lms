@@ -47,7 +47,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv sync; uv run pytest tests/test_health.py`
 
 ### `T02` — Frontend React + Vite + TypeScript + Tailwind Scaffold
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main`)
 * **Suggested Owner:** Antigravity
 * **Depends On:** None
 * **Owned Paths:**
@@ -330,7 +330,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location frontend; npm.cmd run build`
 
 ### `T19` — Windows Startup Scripts, `.env.example` & `README.md`
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main`)
 * **Suggested Owner:** Antigravity
 * **Depends On:** `T01`, `T02`
 * **Owned Paths:**
