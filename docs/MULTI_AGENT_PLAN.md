@@ -1,7 +1,7 @@
 # Kế hoạch phối hợp Đa máy & Đa Agent (2 Máy · 2 Antigravity · 2 Codex)
 
-> Phiên bản: `1.1` | Ngày cập nhật: `2026-12-24` | Repository: `https://github.com/kienutb/utb-lms.git`  
-> Mô hình vận hành: **1 máy online 24/24 (`m1` — Backbone & Integrator)** + **1 máy thỉnh thoảng bật (`m2` — Burst Worker)**, mỗi máy chạy 1 Antigravity + 1 Codex (tối đa 4 agent song song).
+> Phiên bản: `1.2` | Ngày cập nhật: `2026-12-24` | Repository: `https://github.com/kienutb/utb-lms.git`  
+> Mô hình vận hành: **1 máy online 24/24 (`m1` — Backbone, Integrator & Failover)** + **1 máy thỉnh thoảng bật (`m2` — Burst Worker)**, mỗi máy chạy 1 Antigravity + 1 Codex (tối đa 4 agent song song). Khi `m2` tắt, `m1` tự động bật **M2-Offline Failover Mode** (§2.2).
 
 ---
 
@@ -61,6 +61,45 @@ flowchart TB
 | **Khi `m2` bật lại** | — | Chạy `git fetch origin; git ls-remote --heads origin` trước tiên để đồng bộ `origin/main` và chỉ nhận task còn trống (không dựa vào trí nhớ phiên trước). |
 | **Nhả khóa claim quá hạn (Stale Claim)** | Nếu nhánh claim của `m2` **không có commit mới quá 24 giờ** (hoặc người dùng xác nhận `m2` đang nghỉ), `ag-m1` được phép thu hồi và giao lại cho `m1` làm tiếp (checkout từ nhánh WIP nếu có code dở). | Tránh giữ khóa các task chặn đường găng (`T01`, `T02`, `T04`, `T06`, `T08`, `T16`). |
 | **Giữ PR gọn nhẹ** | Review & merge ngay khi PR từ `m2` pass CI/verification, không gom chờ cuối tuần. | Ưu tiên chia commit nhỏ, hoàn thành trọn 1 task `TXX` trong 1 phiên bật máy. |
+
+### 2.2. Chế độ Failover trên Máy 1 khi Máy 2 tắt (`M2-Offline Failover Mode`)
+
+Khi Máy 2 tắt (hoặc đang ngoại tuyến không phản hồi), **Máy 1 (`ag-m1` + `codex-m1`) tự động đảm nhận cả nhiệm vụ code lẫn kiểm tra chéo của Máy 2** ngay trên 2 worktree hiện có — **không tạo thêm worktree phụ** để tránh chồng chéo thư mục và lock:
+
+* **Kế thừa lane tự động:**
+  * **`codex-m1`** (`d:\coding\utb-lms-codex1`, branch `feat/codex1/tXX-<slug>`) kế thừa thêm lane **`codex-m2`**: **`T03`**, **`T11`**, **`T12`**, **`T17`**, **`T20`** (bên cạnh lane gốc `T06`, `T08`, `T16`).
+  * **`ag-m1`** (`d:\coding\utb-lms-ag1`, branch `feat/ag1/tXX-<slug>`) kế thừa thêm lane **`ag-m2`**: **`T10`**, **`T14`**, **`T15`**, **`T13`** (bên cạnh lane gốc `T09`, `T18`, Integrator).
+* **Kiểm tra chéo khác họ model ngay trên Máy 1 (thay cho `ag-m2` / `codex-m2`):**
+  * **`ag-m1`** thay `ag-m2` review **read-only** toàn bộ nhánh/PR của `codex-m1` (`feat/codex1/*`, `fix/codex1/*`).
+  * **`codex-m1`** thay `codex-m2` review **read-only** toàn bộ nhánh/PR của `ag-m1` (`feat/ag1/*`, `fix/ag1/*`).
+  * **Quy tắc cách ly khi review:** chỉ đọc qua `git diff origin/main...origin/<branch>`, `git show <ref>:<path>` hoặc chạy test/build trong **chính worktree của mình** — **tuyệt đối không sửa trực tiếp file trong worktree của agent kia**.
+* **Chống xung đột khi Máy 2 bật lại:**
+  * Trước khi nhận bất kỳ task nào vốn thuộc `m2`, luôn chạy `git fetch origin --prune; git ls-remote --heads origin "*tXX*"`.
+  * Nếu `m2` **chưa claim** → đẩy ngay empty claim commit trên `feat/codex1/tXX-<slug>` hoặc `feat/ag1/tXX-<slug>` để khóa task trên GitHub.
+  * Nếu `m2` **đã có nhánh WIP** và quá **24 giờ** không có commit mới (hoặc người dùng xác nhận `m2` đang tắt) → tách nhánh mới trên `m1` từ **tip nhánh WIP đó** để kế thừa toàn bộ công sức của `m2`; sau khi merge `main`, xóa nhánh WIP cũ của `m2` trên `origin`.
+* **Bảo vệ PII trên Máy 1:** Kể cả khi `m1` chạy các task vốn của `m2` (`T03`, `T10`, `T11`, `T12`, `T13`, `T17`, `T20`), mọi unit/integration test tự động vẫn **CHỈ dùng mock data giả lập** (`2023a0001`, `"Nguyễn Văn A"`).
+* **Công cụ kiểm tra trạng thái Failover (read-only):** Chạy từ `d:\coding\utb-lms`:
+  ```powershell
+  .\scripts\m1-failover-status.ps1
+  # Tuỳ chỉnh ngưỡng stale (mặc định 24 giờ):
+  .\scripts\m1-failover-status.ps1 -StaleHours 12
+  ```
+  Script liệt kê nhánh chưa merge chờ review chéo (`ag-m1` ↔ `codex-m1`), nhánh `m2` quá hạn `[STALE]`, và các task `TODO` đủ `Depends On` được xếp sẵn vào 2 lane kế thừa `codex-m1` / `ag-m1`.
+
+#### Prompt mẫu khi Máy 2 tắt
+
+* **Cho `codex-m1` (`d:\coding\utb-lms-codex1`) — Review chéo `ag-m1` hoặc kế thừa task `codex-m2`:**
+  ```text
+  Chế độ M2-Offline Failover trên Máy 1 (đọc docs/MULTI_AGENT_PLAN.md §2.2 và chạy .\scripts\m1-failover-status.ps1).
+  1) Kiểm tra nhánh chưa merge của ag-m1 (feat/ag1/* hoặc fix/ag1/*): review READ-ONLY qua git diff origin/main...origin/<branch> và báo cáo BLOCKER/HIGH/MEDIUM/LOW (không chạm worktree d:\coding\utb-lms-ag1).
+  2) Nếu được giao kế thừa task của codex-m2 (T03, T11, T12, T17, T20): kiểm tra `git ls-remote --heads origin "*tXX*"`, claim trên feat/codex1/tXX-<slug> (hoặc tách từ nhánh WIP quá 24h), dùng venv D:\.venvs\utb-lms, test hoàn toàn bằng mock data (2023a0001, "Nguyễn Văn A").
+  ```
+* **Cho `ag-m1` (`d:\coding\utb-lms-ag1` hoặc repo chính `d:\coding\utb-lms`) — Review chéo `codex-m1` hoặc kế thừa task `ag-m2`:**
+  ```text
+  Chế độ M2-Offline Failover trên Máy 1 (đọc docs/MULTI_AGENT_PLAN.md §2.2 và chạy .\scripts\m1-failover-status.ps1).
+  1) Kiểm tra nhánh chưa merge của codex-m1 (feat/codex1/* hoặc fix/codex1/*): review READ-ONLY qua git diff origin/main...origin/<branch> (không chạm worktree d:\coding\utb-lms-codex1).
+  2) Nếu kế thừa task của ag-m2 (T10, T14, T15, T13): kiểm tra `git ls-remote --heads origin "*tXX*"`, claim trên feat/ag1/tXX-<slug> (hoặc tách từ nhánh WIP quá 24h), dùng venv D:\.venvs\utb-lms (backend) / npm.cmd (frontend), chỉ dùng mock data.
+  ```
 
 ---
 
