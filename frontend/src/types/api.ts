@@ -78,7 +78,7 @@ export interface AISettingsUpdateRequest {
 }
 
 export interface LMSConnectionStatus {
-  connected: boolean;
+  connected?: boolean;
   base_url: string;
   auth_mode: LMSAuthMode | null;
   username: string | null;
@@ -207,7 +207,7 @@ export interface AIGradeResultPayload {
   provider_used: AIProviderUsed;
   model_used: string;
   fallback_triggered: boolean;
-  ocr_text: string;
+  ocr_text: string | null;
   detected_student_name: string | null;
   detected_mssv: string | null;
   illegible_warnings: string[];

@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
   BookOpen,
   Camera,
+  CheckCircle2,
   ClipboardList,
+  Clock,
   FolderInput,
   Settings,
   Sparkles,
@@ -14,9 +16,9 @@ import {
   Users,
 } from 'lucide-react';
 import { apiGet } from '@/api/client';
-import { queryKeys, useHealthQuery, useLmsStatusQuery } from '@/api/queries';
+import { isLmsConnected, queryKeys, useHealthQuery, useLmsStatusQuery } from '@/api/queries';
 import { OfflineImportModal } from '@/components/OfflineImportModal';
-import type { Course } from '@/types/api';
+import type { Assignment, Course } from '@/types/api';
 
 export default function DashboardPage() {
   const [importOpen, setImportOpen] = useState(false);
@@ -29,11 +31,56 @@ export default function DashboardPage() {
   });
 
   const courses = coursesQuery.data ?? [];
+
+  // M04: Aggregate pending-review and approved counts from per-course assignments.
+  const assignmentQueries = useQueries({
+    queries: courses.map((course) => ({
+      queryKey: queryKeys.courseAssignments(course.id),
+      queryFn: () => apiGet<Assignment[]>(`/courses/${course.id}/assignments`),
+      retry: 0,
+      enabled: coursesQuery.isSuccess,
+    })),
+  });
+
   const totalStudents = courses.reduce((sum, c) => sum + (c.student_count ?? 0), 0);
   const totalAssignments = courses.reduce((sum, c) => sum + (c.assignment_count ?? 0), 0);
+
+  const statsLoading =
+    coursesQuery.isLoading || assignmentQueries.some((query) => query.isLoading);
+  const statsError = coursesQuery.isError || assignmentQueries.some((query) => query.isError);
+
+  const aggregated = assignmentQueries.reduce(
+    (acc, query) => {
+      for (const assign of query.data ?? []) {
+        const st = assign.submission_stats;
+        if (!st) {
+          acc.missingStats += 1;
+          continue;
+        }
+        acc.withStats += 1;
+        // Pending grading/review assumes `approved` and `synced` are disjoint GradeStatus values.
+        const unapproved = Math.max(0, st.submitted - st.approved - st.synced);
+        acc.pending += unapproved;
+        acc.approved += st.approved;
+        acc.synced += st.synced;
+      }
+      return acc;
+    },
+    { pending: 0, approved: 0, synced: 0, missingStats: 0, withStats: 0 },
+  );
+
   const backendOnline = healthQuery.isSuccess;
+  const lmsConnected = isLmsConnected(lmsStatusQuery.data);
   const geminiConfigured = healthQuery.data?.ai.has_gemini_api_key ?? false;
   const openaiConfigured = healthQuery.data?.ai.has_openai_api_key ?? false;
+
+  const metricDisplay = (val: number) => {
+    if (statsLoading) return '…';
+    if (statsError) return '—';
+    if (aggregated.missingStats > 0 && aggregated.withStats === 0) return '—';
+    if (aggregated.missingStats > 0) return `${val}+`;
+    return val;
+  };
 
   return (
     <div className="space-y-6">
@@ -69,7 +116,7 @@ export default function DashboardPage() {
         <div className="flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
           <div className="space-y-1">
-            <p className="font-semibold">Backend chưa chạy trên cổng 8000</p>
+            <p className="font-semibold">Backend chưa chạy trên cổng loopback 8000</p>
             <p className="text-xs leading-relaxed text-amber-800">
               Khởi động đồng thời Backend và Frontend bằng lệnh{' '}
               <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono">
@@ -82,46 +129,80 @@ export default function DashboardPage() {
       )}
 
       {/* KPI cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <KpiCard
-          label="Học phần đã đồng bộ"
-          value={courses.length}
+          label="Học phần"
+          value={coursesQuery.isLoading ? '…' : coursesQuery.isError ? '—' : courses.length}
           hint={
             coursesQuery.isError
-              ? 'Chờ backend kết nối'
-              : `${courses.filter((c) => c.source === 'lms').length} LMS · ${courses.filter((c) => c.source === 'offline').length} offline`
+              ? 'Lỗi tải'
+              : coursesQuery.isLoading
+                ? 'Đang tải…'
+                : `${courses.filter((c) => c.source === 'lms').length} LMS · ${courses.filter((c) => c.source === 'offline').length} offline`
           }
           icon={BookOpen}
           accent="blue"
         />
         <KpiCard
-          label="Tổng sinh viên"
-          value={totalStudents}
-          hint="Khớp chuẩn userid / MSSV"
+          label="Sinh viên"
+          value={coursesQuery.isLoading ? '…' : coursesQuery.isError ? '—' : totalStudents}
+          hint={coursesQuery.isError ? 'Lỗi tải' : 'Chuẩn userid / MSSV'}
           icon={Users}
           accent="emerald"
         />
         <KpiCard
-          label="Bài tập & Kiểm tra"
-          value={totalAssignments}
-          hint="Gồm cả file & onlinetext"
+          label="Bài tập"
+          value={coursesQuery.isLoading ? '…' : coursesQuery.isError ? '—' : totalAssignments}
+          hint={coursesQuery.isError ? 'Lỗi tải' : 'File & onlinetext'}
           icon={ClipboardList}
           accent="indigo"
         />
         <KpiCard
-          label="Trạng thái AI & LMS"
-          value={lmsStatusQuery.data?.connected ? 'Sẵn sàng' : 'Chưa nối LMS'}
+          label="Bài chờ chấm"
+          value={metricDisplay(aggregated.pending)}
+          hint={
+            statsLoading
+              ? 'Đang tải…'
+              : statsError
+                ? 'Lỗi tải tiến độ'
+                : aggregated.missingStats > 0
+                  ? `Thiếu thống kê ở ${aggregated.missingStats} bài`
+                  : aggregated.pending === 0
+                    ? 'Không có bài chờ'
+                    : 'Cần chấm / duyệt'
+          }
+          icon={Clock}
+          accent="amber"
+        />
+        <KpiCard
+          label="Bài đã duyệt"
+          value={metricDisplay(aggregated.approved)}
+          hint={
+            statsLoading
+              ? 'Đang tải…'
+              : statsError
+                ? 'Lỗi tải tiến độ'
+                : aggregated.missingStats > 0
+                  ? `Thiếu thống kê ở ${aggregated.missingStats} bài`
+                  : `${aggregated.synced} đã đẩy LMS`
+          }
+          icon={CheckCircle2}
+          accent="emerald"
+        />
+        <KpiCard
+          label="LMS & AI"
+          value={lmsConnected ? 'Sẵn sàng' : 'Chưa nối LMS'}
           hint={
             geminiConfigured
               ? openaiConfigured
-                ? 'Gemini (chính) + OpenAI (fallback)'
+                ? 'Gemini + OpenAI'
                 : 'Gemini sẵn sàng'
               : openaiConfigured
-                ? 'Chỉ OpenAI khả dụng'
-                : 'Chưa cấu hình API Key'
+                ? 'Chỉ OpenAI'
+                : 'Chưa có key'
           }
           icon={Sparkles}
-          accent={lmsStatusQuery.data?.connected && geminiConfigured ? 'emerald' : 'amber'}
+          accent={lmsConnected && geminiConfigured ? 'emerald' : 'amber'}
         />
       </div>
 
@@ -173,6 +254,11 @@ export default function DashboardPage() {
 
         {coursesQuery.isLoading ? (
           <div className="p-6 text-sm text-slate-500">Đang tải danh sách học phần...</div>
+        ) : coursesQuery.isError ? (
+          <div className="flex items-start gap-2 p-6 text-sm text-amber-800">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>Không thể tải danh sách học phần từ backend.</span>
+          </div>
         ) : courses.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 px-6 py-10 text-center">
             <BookOpen className="h-8 w-8 text-slate-300" />
@@ -260,15 +346,17 @@ function KpiCard({ label, value, hint, icon: Icon, accent }: KpiCardProps) {
   };
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="flex items-start justify-between gap-3">
-        <div>
+    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
           <p className="text-xs font-medium text-slate-500">{label}</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900">{value}</p>
-          <p className="mt-1 text-xs text-slate-500">{hint}</p>
+          <p className="mt-1.5 text-xl font-bold text-slate-900">{value}</p>
+          <p className="mt-1 truncate text-[11px] text-slate-500">{hint}</p>
         </div>
-        <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${accentMap[accent]}`}>
-          <Icon className="h-5 w-5" />
+        <div
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${accentMap[accent]}`}
+        >
+          <Icon className="h-4 w-4" />
         </div>
       </div>
     </div>

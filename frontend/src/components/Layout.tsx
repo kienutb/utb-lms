@@ -12,7 +12,7 @@ import {
   Table2,
   X,
 } from 'lucide-react';
-import { useHealthQuery, useLmsStatusQuery } from '@/api/queries';
+import { isLmsConnected, useHealthQuery, useLmsStatusQuery } from '@/api/queries';
 
 interface NavItem {
   to: string;
@@ -38,7 +38,7 @@ export function Layout() {
   const backendOnline = healthQuery.isSuccess;
   const geminiReady = healthQuery.data?.ai.has_gemini_api_key ?? false;
   const openaiReady = healthQuery.data?.ai.has_openai_api_key ?? false;
-  const lmsConnected = lmsQuery.data?.connected ?? false;
+  const lmsConnected = isLmsConnected(lmsQuery.data);
 
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col">
