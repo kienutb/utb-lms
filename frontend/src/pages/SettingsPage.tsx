@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { ApiClientError, apiGet, apiPost, apiPut } from '@/api/client';
-import { queryKeys, useLmsStatusQuery } from '@/api/queries';
+import { isLmsConnected, queryKeys, useLmsStatusQuery } from '@/api/queries';
 import type {
   AIProviderName,
   AIQuality,
@@ -166,6 +166,18 @@ export default function SettingsPage() {
     },
   });
 
+  const handleAuthModeChange = (nextMode: LMSAuthMode) => {
+    setAuthMode(nextMode);
+    setLmsMessage(null);
+    // H04: Clear secrets that are no longer allowed by the selected auth mode.
+    if (nextMode === 'rest_token') {
+      setPassword('');
+      setSessionCookie('');
+    } else if (nextMode === 'web_session') {
+      setRestToken('');
+    }
+  };
+
   const handleLmsSubmit = (e: FormEvent) => {
     e.preventDefault();
     setLmsMessage(null);
@@ -173,15 +185,27 @@ export default function SettingsPage() {
       base_url: baseUrl.trim() || 'https://lms.utb.edu.vn',
       auth_mode: authMode,
     };
-    if (restToken.trim()) payload.rest_token = restToken.trim();
-    if (username.trim()) payload.username = username.trim();
-    if (password) payload.password = password;
-    if (sessionCookie.trim()) payload.session_cookie = sessionCookie.trim();
+    // H04: Only send fields permitted for the active authentication mode.
+    if (authMode === 'rest_token' || authMode === 'hybrid') {
+      if (restToken.trim()) payload.rest_token = restToken.trim();
+    }
+    if (authMode === 'web_session' || authMode === 'hybrid') {
+      if (username.trim()) payload.username = username.trim();
+      if (password) payload.password = password;
+      if (sessionCookie.trim()) payload.session_cookie = sessionCookie.trim();
+    }
     lmsConnectMutation.mutate(payload);
   };
 
   const handleAiSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (!aiSettingsQuery.isSuccess) {
+      setAiMessage({
+        tone: 'err',
+        text: 'Chưa tải xong cấu hình AI hiện tại từ backend. Vui lòng thử lại trước khi lưu.',
+      });
+      return;
+    }
     setAiMessage(null);
     const payload: AISettingsUpdateRequest = {
       provider,
@@ -195,7 +219,9 @@ export default function SettingsPage() {
   };
 
   const lmsStatus = lmsStatusQuery.data;
+  const lmsConnected = isLmsConnected(lmsStatus);
   const aiSettings = aiSettingsQuery.data;
+  const aiFormReady = aiSettingsQuery.isSuccess;
 
   return (
     <div className="space-y-6">
@@ -222,17 +248,17 @@ export default function SettingsPage() {
             </div>
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                lmsStatus?.connected
+                lmsConnected
                   ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
                   : 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  lmsStatus?.connected ? 'bg-emerald-500' : 'bg-amber-500'
+                  lmsConnected ? 'bg-emerald-500' : 'bg-amber-500'
                 }`}
               />
-              {lmsStatus?.connected ? 'Đã kết nối' : 'Chưa kết nối'}
+              {lmsConnected ? 'Đã kết nối' : 'Chưa kết nối'}
             </span>
           </div>
 
@@ -296,7 +322,7 @@ export default function SettingsPage() {
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => setAuthMode(opt.value)}
+                    onClick={() => handleAuthModeChange(opt.value)}
                     className={`rounded-xl border p-2.5 text-left transition ${
                       authMode === opt.value
                         ? 'border-utb-500 bg-utb-50 text-utb-900'
@@ -435,16 +461,26 @@ export default function SettingsPage() {
           </div>
 
           {aiSettingsQuery.isError && (
-            <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>
-                Chưa tải được cấu hình từ backend (<code>GET /api/v1/settings/ai</code>). Hãy đảm
-                bảo backend đang chạy bằng <code>.\scripts\dev.ps1</code>.
-              </span>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  Chưa tải được cấu hình từ backend (<code>GET /api/v1/settings/ai</code>). Nút lưu
+                  tạm khóa để tránh ghi đè bằng giá trị mặc định.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void aiSettingsQuery.refetch()}
+                className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                Thử lại
+              </button>
             </div>
           )}
 
           <form onSubmit={handleAiSubmit} className="mt-5 space-y-4">
+            <fieldset disabled={!aiFormReady || aiSaveMutation.isPending} className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-1.5">
                 <label htmlFor="ai-provider" className="block text-sm font-medium text-slate-700">
@@ -600,32 +636,34 @@ export default function SettingsPage() {
               </div>
             )}
 
+            </fieldset>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap gap-2">
-                {(['gemini', 'openai', 'auto'] as AIProviderName[]).map((provider) => (
+                {(['gemini', 'openai', 'auto'] as AIProviderName[]).map((p) => (
                   <button
-                    key={provider}
+                    key={p}
                     type="button"
                     disabled={aiTestMutation.isPending}
                     onClick={() => {
                       setTestResult(null);
-                      aiTestMutation.mutate(provider);
+                      aiTestMutation.mutate(p);
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
-                    {aiTestMutation.isPending && aiTestMutation.variables === provider ? (
+                    {aiTestMutation.isPending && aiTestMutation.variables === p ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <FlaskConical className="h-3.5 w-3.5" />
                     )}
-                    <span>Test {provider}</span>
+                    <span>Test {p}</span>
                   </button>
                 ))}
               </div>
 
               <button
                 type="submit"
-                disabled={aiSaveMutation.isPending}
+                disabled={!aiFormReady || aiSaveMutation.isPending}
                 className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 disabled:opacity-60"
               >
                 {aiSaveMutation.isPending ? (
@@ -633,7 +671,13 @@ export default function SettingsPage() {
                 ) : (
                   <Save className="h-4 w-4" />
                 )}
-                <span>{aiSaveMutation.isPending ? 'Đang lưu...' : 'Lưu cấu hình AI'}</span>
+                <span>
+                  {aiSaveMutation.isPending
+                    ? 'Đang lưu...'
+                    : aiSettingsQuery.isLoading
+                      ? 'Đang tải...'
+                      : 'Lưu cấu hình AI'}
+                </span>
               </button>
             </div>
           </form>
