@@ -37,25 +37,34 @@
 
 # 2. Mở file .env và điền GEMINI_API_KEY (ưu tiên) và/hoặc OPENAI_API_KEY
 
-# 3. Khởi chạy đồng thời Backend (:8000) và Frontend (:5173)
+# 3. Khởi chạy Backend (:8000) và Frontend (:5173) — MẶC ĐỊNH CHỈ NGHE LOOPBACK 127.0.0.1 (an toàn)
 .\scripts\dev.ps1
 
-# Hoặc mở Backend và Frontend ở 2 cửa sổ PowerShell riêng:
-.\scripts\dev.ps1 -SeparateWindows
+# Khi cần quét QR chụp bài tự luận từ điện thoại cùng Wi-Fi LAN:
+# (Backend vẫn chỉ nghe 127.0.0.1; Vite chỉ mở /api/v1/mobile/* cho thiết bị LAN, chặn mọi API giảng viên)
+.\scripts\dev.ps1 -EnableLanMobile
+
+# Hoặc mở Backend và Frontend ở 2 cửa sổ PowerShell riêng (tùy chọn đổi port tự động đồng bộ proxy Vite):
+.\scripts\dev.ps1 -BackendPort 8001 -SeparateWindows
 ```
 
 Sau khi chạy:
-* **Giao diện giảng viên:** `http://localhost:5173`
-* **API Docs (Swagger):** `http://localhost:8000/docs`
-* **Chụp bài tự luận bằng điện thoại (cùng Wi-Fi LAN):** vào mục **Chấm tự luận ảnh** → bấm mở **QR** và quét bằng điện thoại (`http://<LAN_IP>:5173/mobile-upload/<token>`).
+* **Giao diện giảng viên (máy cục bộ):** `http://127.0.0.1:5173`
+* **API Docs (Swagger — chỉ máy cục bộ):** `http://127.0.0.1:8000/docs`
+* **Chụp bài tự luận bằng điện thoại (cùng Wi-Fi LAN, khi bật `-EnableLanMobile`):** vào mục **Chấm tự luận ảnh** → bấm mở **QR** và quét bằng điện thoại (`http://<LAN_IP>:5173/mobile-upload/<token>`).
+
+### Lưu ý về biến môi trường `.env`
+* Đang có hiệu lực ngay: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `APP_SECRET_KEY` (backend `config.py`) và `BACKEND_PORT`, `FRONTEND_PORT` (`scripts/dev.ps1` & Vite proxy).
+* Các biến `AI_DEFAULT_PROVIDER`, `GEMINI_MODEL_*`, `OPENAI_MODEL_*`, `AI_DEFAULT_ROUNDING_STEP`, `AI_MAX_CONCURRENCY`, `LMS_BASE_URL` trong `.env.example` hiện **đang đánh dấu dự kiến** cho `T03`/`T04`/`T06` — cấu hình provider/quality/rounding/concurrency hiện được chỉnh và lưu mã hóa qua trang **Cấu hình LMS & AI** (`PUT /api/v1/settings/ai`).
 
 ### Môi trường ảo `uv` dùng chung trên Máy 1
-`scripts/setup.ps1` và `scripts/dev.ps1` tự động nhận diện (nếu tồn tại `D:\.venvs`) và tái sử dụng:
+`scripts/setup.ps1` và `scripts/dev.ps1` **bắt buộc dùng venv ngoài repo** (tự nhận diện khi tồn tại `D:\.venvs`, không tự tạo `.venv` trong mã nguồn và không sửa biến môi trường toàn cục):
 * `UV_CACHE_DIR = D:\.uv-cache`
+* `UV_LINK_MODE = hardlink`
 * `UV_PYTHON_INSTALL_DIR = D:\.venvs\python`
 * `UV_PROJECT_ENVIRONMENT = D:\.venvs\utb-lms`
 
-Không tạo `.venv` trong thư mục mã nguồn và không đặt `UV_PROJECT_ENVIRONMENT = D:\.venvs` (gốc) toàn cục. Trên máy khác không có `D:\.venvs`, script tự động dùng cấu hình `uv` mặc định của máy đó.
+Không đặt `UV_PROJECT_ENVIRONMENT = D:\.venvs` (gốc) toàn cục. Trên máy khác không có `D:\.venvs`, hãy đặt `$env:UV_PROJECT_ENVIRONMENT` trỏ tới thư mục venv ngoài repo trước khi chạy `.\scripts\setup.ps1`.
 
 ---
 
