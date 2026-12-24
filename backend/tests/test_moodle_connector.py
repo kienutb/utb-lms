@@ -415,3 +415,20 @@ async def test_runtime_base_url(monkeypatch):
     monkeypatch.setattr(settings, "lms_base_url", BASE)
     async with MoodleSessionClient() as web, MoodleRestClient(None) as rest:
         assert web.base == rest.base == httpx.URL(BASE + "/")
+
+
+@pytest.mark.parametrize("attr", ['id="loginerrormessage"', 'class="alert-danger"'])
+async def test_login_error_stops_before_dashboard(attr):
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, text='<input name="logintoken" value="nonce">')
+        return httpx.Response(200, text=f"<div {attr}>Invalid login</div>")
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        with pytest.raises(MoodleError, match="LMS_AUTH_FAILED"):
+            await web.login("teacher", "mock")
+        assert web.sesskey is None
+    assert calls == [("GET", "/login/index.php"), ("POST", "/login/index.php")]

@@ -152,7 +152,12 @@ class MoodleSessionClient(MoodleClient):
             data = {"username": username, "password": password}
             if token:
                 data["logintoken"] = token["value"]
-            await self._page("login/index.php", data=data, login=True)
+            result, _ = await self._page("login/index.php", data=data, login=True)
+            if any(
+                banner.get_text(strip=True)
+                for banner in result.select("#loginerrormessage, .alert-danger")
+            ):
+                raise MoodleError("LMS_AUTH_FAILED")
         page, _ = await self._page("my/")
         if not self.sesskey:
             raise MoodleError("LMS_AUTH_FAILED")

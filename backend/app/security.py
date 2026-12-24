@@ -1,3 +1,4 @@
+import errno
 import logging
 import os
 import re
@@ -26,7 +27,7 @@ def _windows_user_sid():
     return sid[0].decode("ascii")
 
 
-def _restrict(path):
+def _restrict(path, *, target_name=None):
     if os.name != "nt":
         path.chmod(0o600)
         return
@@ -39,7 +40,31 @@ def _restrict(path):
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        logging.getLogger(__name__).warning("Could not restrict local settings ACL")
+        logging.getLogger(__name__).warning(
+            "Could not restrict ACL for %s", target_name or path.name
+        )
+
+
+def _publish_key(temp, path, content):
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        return
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (1, 50) and exc.errno not in (
+            errno.EOPNOTSUPP,
+            errno.EINVAL,
+            errno.EXDEV,
+        ):
+            raise
+        # Virtual drives may support exclusive creation but not hard links.
+        try:
+            handle = path.open("xb")
+        except FileExistsError:
+            return
+        with handle:
+            _restrict(path)
+            handle.write(content)
 
 
 def private_write(path: Path, content: bytes, *, exclusive=False):
@@ -47,14 +72,10 @@ def private_write(path: Path, content: bytes, *, exclusive=False):
     with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
     try:
-        _restrict(temp)
+        _restrict(temp, target_name=path.name)
         temp.write_bytes(content)
         if exclusive:
-            # Publish only a complete key, without replacing another process's key.
-            try:
-                os.link(temp, path)
-            except FileExistsError:
-                pass
+            _publish_key(temp, path, content)
         else:
             temp.replace(path)
     finally:

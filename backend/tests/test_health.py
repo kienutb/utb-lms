@@ -209,3 +209,44 @@ def test_cached_sid(monkeypatch):
         assert len(calls) == 1
     finally:
         security._windows_user_sid.cache_clear()
+
+
+def test_key_without_hardlinks(client, monkeypatch):
+    def unsupported(*args):
+        error = OSError("Incorrect function")
+        error.winerror = 1
+        raise error
+
+    monkeypatch.setattr(security.os, "link", unsupported)
+    path = settings.data_dir / ".secret.key"
+    encrypted = security.encrypt("mock")
+    first = path.read_bytes()
+    security.private_write(path, Fernet.generate_key(), exclusive=True)
+    assert path.read_bytes() == first
+    assert security.decrypt(encrypted) == "mock"
+    assert client.put("/api/v1/settings/ai", json={"concurrency": 6}).status_code == 200
+    assert load_ai_settings().concurrency == 6
+
+
+def test_link_permission_error_propagates(client, monkeypatch):
+    def denied(*args):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(security.os, "link", denied)
+    with pytest.raises(PermissionError):
+        security.encrypt("mock")
+    assert not (settings.data_dir / ".secret.key").exists()
+
+
+@pytest.mark.skipif(security.os.name != "nt", reason="Windows ACL")
+def test_acl_warning_names_target_only(client, monkeypatch, caplog):
+    def unsupported(*args, **kwargs):
+        raise OSError("private detail")
+
+    monkeypatch.setattr(security, "_windows_user_sid", unsupported)
+    path = settings.data_dir / "ai.enc"
+    security.private_write(path, b"mock-private-data")
+    assert "ai.enc" in caplog.text
+    assert "mock-private-data" not in caplog.text
+    assert "private detail" not in caplog.text
+    assert str(path.parent) not in caplog.text
