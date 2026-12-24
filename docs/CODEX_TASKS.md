@@ -63,7 +63,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location frontend; npm.cmd install; npm.cmd run build`
 
 ### `T03` — Dual AI Grading Engine (Gemini Primary + OpenAI Fallback)
-* **Status:** `TODO`
+* **Status:** `DONE` (`codex-m1`, merged into `main` at `995da91`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`
 * **Owned Paths:**
@@ -123,7 +123,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv run pytest tests/test_offline_importer.py`
 
 ### `T06` — LMS Auth, Course, Roster & Submission Sync API
-* **Status:** `TODO`
+* **Status:** `DONE` (`codex-m1`, merged into `main` at `2a1395b`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`, `T04`, `T05`
 * **Owned Paths:**
@@ -138,7 +138,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv run pytest tests/test_lms_router.py`
 
 ### `T07` — Frontend LMS Login, AI Settings, Courses & Submissions UI
-* **Status:** `DONE` (`ag-m1`, merged into `main`, awaiting backend `T06` for live LMS sync)
+* **Status:** `DONE` (`ag-m1`, merged into `main`; backend `T06` & `T03` ping merged)
 * **Suggested Owner:** Antigravity
 * **Depends On:** `T02`, `T06`
 * **Owned Paths:**
@@ -192,7 +192,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 ## Sprint 4 — Document/Image Pipeline, Photo Essay AI Grader & Mobile QR
 
 ### `T10` — File & Image Preprocessor Pipeline
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main` at `69d7b94` / `2a1395b`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`
 * **Owned Paths:**
