@@ -2,7 +2,8 @@
 
 import json
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -31,6 +32,14 @@ from .lms import DB, failure
 from .rubrics import Criterion, validate_scores
 
 router = APIRouter()
+_grade_write_lock = Lock()
+PREVIEW_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+ORIGINAL_TYPES = {**PREVIEW_TYPES, ".pdf": "application/pdf"}
 ARRAYS = ("criteria_scores", "improvement_suggestions", "illegible_warnings")
 USAGE = ("input_tokens", "output_tokens", "latency_ms")
 
@@ -144,26 +153,28 @@ def cache_path(value, *, output=False):
     """Reject traversal, Windows alternate streams and links anywhere under data_dir."""
     base = settings.data_dir.resolve()
     path = Path(value or "")
-    if not path.is_absolute():
-        path = base / path
     try:
+        # Check the raw path before resolve() can erase traversal and links.
+        if ".." in path.parts or ":" in str(path)[len(path.drive) :]:
+            raise ValueError
+        if not path.is_absolute():
+            if path.anchor:
+                raise ValueError
+            path = base / path
+        if path.drive.casefold() != base.drive.casefold():
+            raise ValueError
+        current = path
+        while current != base and current != current.parent:
+            if current.is_symlink() or current.is_junction():
+                raise ValueError
+            current = current.parent
+        # Resolve both sides so Windows short names match their Unicode names.
+        path = path.resolve()
         relative = path.relative_to(base)
         if not relative.parts or relative.parts[0] not in (
             "submissions",
             "preprocessed",
         ):
-            raise ValueError
-        current = base
-        for part in relative.parts:
-            current = current / part
-            if (
-                part == ".."
-                or ":" in part
-                or current.is_symlink()
-                or current.is_junction()
-            ):
-                raise ValueError
-        if not path.resolve().is_relative_to(base / relative.parts[0]):
             raise ValueError
         if not output and not path.is_file():
             raise ValueError
@@ -187,10 +198,18 @@ def download(
     name = (
         path.name if preview else Path(file.original_filename.replace("\\", "/")).name
     )
+    suffix = Path(name).suffix.lower()
+    media = (PREVIEW_TYPES if preview else ORIGINAL_TYPES).get(suffix)
+    # A stored MIME hint may fill in a missing suffix, never override one.
+    if not preview and not suffix and not name.startswith("."):
+        hint = (file.mime_type or "").strip().lower()
+        if hint in ORIGINAL_TYPES.values():
+            media = hint
     return FileResponse(
         path,
         filename=name or "submission",
-        media_type="application/octet-stream",
+        media_type=media or "application/octet-stream",
+        content_disposition_type="inline" if media else "attachment",
         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
     )
 
@@ -223,7 +242,13 @@ def inputs(sub, files):
         if doc.images:
             previews[file.id] = str(doc.images[0].path)
         for entry in doc.extracted_files:
-            if entry.original_filename.lower().endswith(".zip"):
+            member = PurePosixPath(entry.original_filename)
+            if "__MACOSX" in member.parts[:-1] or member.name.casefold() in (
+                ".ds_store",
+                "thumbs.db",
+            ):
+                continue
+            if member.suffix.lower() == ".zip":
                 raise ValueError
             child = preprocess_submission_file(
                 cache_path(entry.local_path),
@@ -325,30 +350,31 @@ def grade_one(db, key, body, config, assignment_id=None):
         raise failure(400, "AI_KEY_MISSING", "Chưa cấu hình khóa AI.") from None
     except ProviderError:
         raise failure(502, "AI_PROVIDER_ERROR", "Không thể chấm bài bằng AI.") from None
-    guard(db, sub)
-    maximum = assignment.max_grade
-    assignment = require_assignment(db, sub.assignment_id)
-    sub = db.get(Submission, key)
-    if (
-        body.rubric_id is None and assignment.active_rubric_id != rubric.id
-    ) or assignment.max_grade != maximum:
-        raise conflict()
-    for file in db.scalars(
-        select(SubmissionFile).where(SubmissionFile.submission_id == key)
-    ):
-        file.preprocessed_path = previews.get(file.id)
     data = payload.model_dump()
     for name in ARRAYS:
         data[name + "_json"] = json.dumps(data.pop(name), ensure_ascii=False)
     data.update(data.pop("token_usage"))
     result = AIGradeResult(submission_id=key, rubric_id=rubric.id, **data)
-    db.add(result)
-    sub.updated_at = utc_now()
-    sub.grade_status = "ai_draft"
-    sub.final_grade = sub.final_feedback = None
-    db.flush()
-    response = result_data(result)
-    db.commit()
+    # Serialize only SQLite writes. Commit or rollback before releasing the lock.
+    with _grade_write_lock, db.begin():
+        guard(db, sub)
+        maximum = assignment.max_grade
+        assignment = require_assignment(db, sub.assignment_id)
+        sub = db.get(Submission, key)
+        if (
+            body.rubric_id is None and assignment.active_rubric_id != rubric.id
+        ) or assignment.max_grade != maximum:
+            raise conflict()
+        for file in db.scalars(
+            select(SubmissionFile).where(SubmissionFile.submission_id == key)
+        ):
+            file.preprocessed_path = previews.get(file.id)
+        db.add(result)
+        sub.updated_at = utc_now()
+        sub.grade_status = "ai_draft"
+        sub.final_grade = sub.final_feedback = None
+        db.flush()
+        response = result_data(result)
     return response
 
 
@@ -464,11 +490,12 @@ def review(result_id: int, body: Review, db: DB) -> ApiResponse[dict]:
         sub.final_feedback = body.final_feedback
     if body.override_note is not None:
         result.override_note = body.override_note
-    if (
-        body.criteria_scores
+    edited = (
+        body.criteria_scores is not None
         or body.final_grade is not None
         or body.final_feedback is not None
-    ):
+    )
+    if edited:
         result.is_override = 1
     if body.approve is True:
         if sub.final_grade is None:
@@ -478,7 +505,7 @@ def review(result_id: int, body: Review, db: DB) -> ApiResponse[dict]:
         if sub.final_feedback is None:
             sub.final_feedback = result.feedback_vi
         sub.grade_status = "approved"
-    else:
+    elif body.approve is False or edited:
         sub.grade_status = "ai_draft"
     sub.updated_at = utc_now()
     db.flush()

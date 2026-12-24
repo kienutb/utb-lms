@@ -1,5 +1,7 @@
+import ctypes
 import json
-from threading import Event, Thread
+import os
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 from zipfile import ZipFile
@@ -238,7 +240,92 @@ def test_files(env):
         env.sdk.call_args_list[0].kwargs["contents"][1].inline_data.mime_type
         == "image/png"
     )
-    assert env.client.get(FILE + "?variant=preprocessed").content.startswith(b"\x89PNG")
+    preview = env.client.get(FILE + "?variant=preprocessed")
+    assert preview.content.startswith(b"\x89PNG")
+    assert preview.headers["content-type"] == "image/png"
+    assert preview.headers["content-disposition"].startswith("inline;")
+    assert preview.headers["x-content-type-options"] == "nosniff"
+    assert preview.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "name,hint,media",
+    [
+        ("mock.PDF", None, "application/pdf"),
+        ("mock.png", None, "image/png"),
+        ("mock.jpg", None, "image/jpeg"),
+        ("mock.jpeg", None, "image/jpeg"),
+        ("mock.webp", None, "image/webp"),
+        ("mock", "application/pdf", "application/pdf"),
+        ("mock.html", "image/png", None),
+        ("mock.svg", "image/svg+xml", None),
+        ("mock.docx", None, None),
+        ("mock.zip", None, None),
+        ("mock", "text/html", None),
+    ],
+)
+def test_original_response(env, name, hint, media):
+    with env.db.begin() as session:
+        item = session.get(SubmissionFile, 1)
+        item.original_filename = name
+        item.mime_type = hint
+    response = env.client.get(FILE)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == (media or "application/octet-stream")
+    assert response.headers["content-disposition"].startswith(
+        "inline;" if media else "attachment;"
+    )
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3")
+def test_short_cache_path(env, monkeypatch):
+    base = settings.data_dir / "Đường dẫn Unicode dài"
+    path = base / "submissions" / "bài làm mẫu.txt"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"mock")
+    monkeypatch.setattr(settings, "data_dir", base)
+    buf = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+    if not length or buf.value == str(path):
+        pytest.skip("No short name on this volume")
+    with env.db.begin() as session:
+        session.get(SubmissionFile, 1).local_path = buf.value
+    assert env.client.get(FILE).content == b"mock"
+
+
+def test_cache_raw_checks(env):
+    for unsafe in (
+        env.path.parent / ".." / env.path.parent.name / env.path.name,
+        str(env.path) + ":stream",
+    ):
+        with pytest.raises(grading.HTTPException) as exc:
+            grading.cache_path(unsafe, output=True)
+        assert exc.value.status_code == 404
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction")
+def test_cache_junction_within_root(env):
+    import _winapi
+
+    link = env.path.parent.parent / "junction"
+    _winapi.CreateJunction(str(env.path.parent), str(link))
+    assert link.is_junction()
+    with pytest.raises(grading.HTTPException) as exc:
+        grading.cache_path(link / env.path.name)
+    assert exc.value.status_code == 404
+
+
+def test_cache_symlink_within_root(env):
+    link = env.path.parent.parent / "alias"
+    try:
+        link.symlink_to(env.path.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    with pytest.raises(grading.HTTPException) as exc:
+        grading.cache_path(link / env.path.name)
+    assert exc.value.status_code == 404
 
 
 @pytest.mark.parametrize("variant", ["original", "preprocessed"])
@@ -348,11 +435,82 @@ def test_changed_during_grading(env):
 
 def test_zip_submission(env):
     with ZipFile(env.path, "w") as archive:
+        archive.writestr("__MACOSX/._demo.asm", "ignored metadata")
+        archive.writestr("src/.DS_Store", "ignored metadata")
+        archive.writestr("Thumbs.db", "ignored metadata")
         archive.writestr("src/demo.asm", "MOV R1, R2")
     with env.db.begin() as session:
         session.get(SubmissionFile, 1).original_filename = "mock.zip"
     assert env.client.post(GRADE, json={}).status_code == 200
     assert "MOV R1, R2" in env.sdk.call_args_list[0].kwargs["contents"][0]
+    assert "ignored metadata" not in env.sdk.call_args_list[0].kwargs["contents"][0]
+
+
+@pytest.mark.parametrize("member", [None, "nested.ZIP", "data.bin"])
+def test_unreadable_zip(env, member):
+    with ZipFile(env.path, "w") as archive:
+        archive.writestr(".DS_Store", "ignored")
+        if member:
+            archive.writestr("src/demo.asm", "MOV A, B")
+            archive.writestr(member, "bad")
+    with env.db.begin() as session:
+        session.get(SubmissionFile, 1).original_filename = "mock.zip"
+        session.get(Submission, 1).onlinetext_html = None
+    assert env.client.post(GRADE, json={}).status_code == 422
+    env.sdk.assert_not_called()
+
+
+def test_parallel_batch_writes(env):
+    keys = list(range(10, 22))
+    with env.db.begin() as session:
+        for key in keys:
+            session.add(
+                Submission(
+                    id=key,
+                    assignment_id=1,
+                    status="submitted",
+                    submission_type="onlinetext",
+                    onlinetext_html="mock",
+                )
+            )
+    barrier = Barrier(2, timeout=5)
+
+    def parallel(**kwargs):
+        if kwargs["config"].response_schema is OCR:
+            barrier.wait()
+        return generate(**kwargs)
+
+    env.sdk.side_effect = parallel
+    job = env.client.post(BATCH, json={"submission_ids": keys}).json()["data"]["job_id"]
+    state = env.client.get(API + "/jobs/" + job).json()["data"]
+    assert state["status"] == "completed" and state["done"] == len(keys)
+    assert state["failed"] == 0 and not state["errors"]
+    with env.db() as session:
+        assert sorted(session.scalars(select(AIGradeResult.submission_id))) == keys
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"final_grade": 8},
+        {"final_feedback": "new"},
+        {"criteria_scores": [{"criterion_id": "c1", "score": 8}]},
+        {"approve": False},
+    ],
+)
+def test_approved_note_only(env, change):
+    assert env.client.post(GRADE, json={}).status_code == 200
+    assert env.client.patch(EDIT, json={"approve": True}).status_code == 200
+    for payload in (
+        {"override_note": "note"},
+        {"override_note": "updated", "approve": None},
+    ):
+        result = env.client.patch(EDIT, json=payload).json()["data"]
+        assert result["grade_status"] == "approved"
+        assert result["override_note"] == payload["override_note"]
+    assert (
+        env.client.patch(EDIT, json=change).json()["data"]["grade_status"] == "ai_draft"
+    )
 
 
 def test_batch_subset_and_regrade(env):
