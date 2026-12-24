@@ -106,7 +106,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 ## Sprint 2 — Course Sync, Submissions & Offline Import
 
 ### `T05` — Offline Moodle `.zip`/Excel Importer (Nâng cấp từ `moodle_grader.py`)
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`
 * **Owned Paths:**
