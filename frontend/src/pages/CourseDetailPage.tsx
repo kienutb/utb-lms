@@ -99,7 +99,10 @@ export default function CourseDetailPage() {
   });
 
   const assignments = assignmentsQuery.data ?? [];
-  const students = studentsQuery.data ?? [];
+  // M05: Always render students sorted by MSSV ascending even if backend returns unsorted rows.
+  const students = [...(studentsQuery.data ?? [])].sort((a, b) =>
+    a.mssv.localeCompare(b.mssv, 'vi', { numeric: true, sensitivity: 'base' }),
+  );
 
   return (
     <div className="space-y-6">

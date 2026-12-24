@@ -53,8 +53,12 @@ export default function DashboardPage() {
     (acc, query) => {
       for (const assign of query.data ?? []) {
         const st = assign.submission_stats;
-        if (!st) continue;
-        // Pending grading/review: submitted minus already approved or synced.
+        if (!st) {
+          acc.missingStats += 1;
+          continue;
+        }
+        acc.withStats += 1;
+        // Pending grading/review assumes `approved` and `synced` are disjoint GradeStatus values.
         const unapproved = Math.max(0, st.submitted - st.approved - st.synced);
         acc.pending += unapproved;
         acc.approved += st.approved;
@@ -62,7 +66,7 @@ export default function DashboardPage() {
       }
       return acc;
     },
-    { pending: 0, approved: 0, synced: 0 },
+    { pending: 0, approved: 0, synced: 0, missingStats: 0, withStats: 0 },
   );
 
   const backendOnline = healthQuery.isSuccess;
@@ -73,6 +77,8 @@ export default function DashboardPage() {
   const metricDisplay = (val: number) => {
     if (statsLoading) return '…';
     if (statsError) return '—';
+    if (aggregated.missingStats > 0 && aggregated.withStats === 0) return '—';
+    if (aggregated.missingStats > 0) return `${val}+`;
     return val;
   };
 
@@ -159,9 +165,11 @@ export default function DashboardPage() {
               ? 'Đang tải…'
               : statsError
                 ? 'Lỗi tải tiến độ'
-                : aggregated.pending === 0
-                  ? 'Không có bài chờ'
-                  : 'Cần chấm / duyệt'
+                : aggregated.missingStats > 0
+                  ? `Thiếu thống kê ở ${aggregated.missingStats} bài`
+                  : aggregated.pending === 0
+                    ? 'Không có bài chờ'
+                    : 'Cần chấm / duyệt'
           }
           icon={Clock}
           accent="amber"
@@ -174,7 +182,9 @@ export default function DashboardPage() {
               ? 'Đang tải…'
               : statsError
                 ? 'Lỗi tải tiến độ'
-                : `${aggregated.synced} đã đẩy LMS`
+                : aggregated.missingStats > 0
+                  ? `Thiếu thống kê ở ${aggregated.missingStats} bài`
+                  : `${aggregated.synced} đã đẩy LMS`
           }
           icon={CheckCircle2}
           accent="emerald"

@@ -91,6 +91,9 @@ class _RawEntry:
     filename: str
     source_type: Literal["zip", "dir"]
     zip_member: str | None = None
+    zip_index: int | None = None
+    zip_crc: int | None = None
+    zip_size: int | None = None
     disk_path: Path | None = None
 
 
@@ -153,33 +156,32 @@ def _ensure_safe_within(target: Path, root: Path, *, label: str) -> Path:
     return Path(target_real)
 
 
-def _sanitize_segment(segment: str) -> str:
-    cleaned = unicodedata.normalize("NFC", segment)
-    cleaned = _WINDOWS_INVALID_CHARS_RE.sub("_", cleaned).strip(" .")
-    if not cleaned or cleaned in (".", ".."):
-        return "unnamed"
-    stem = cleaned.split(".", 1)[0].upper()
-    if stem in _WINDOWS_RESERVED_STEMS:
-        cleaned = f"_{cleaned}"
-    return cleaned
+def _display_rel_filename(name: str) -> str:
+    """Preserve original safe relative POSIX display name (M02).
 
-
-def _safe_rel_filename(name: str) -> str:
-    """Preserve normalized relative POSIX path while removing traversal/invalid chars."""
-    raw = name.replace("\\", "/")
+    Strips traversal segments and leading slashes/backslashes, normalizes Unicode NFC,
+    but retains original punctuation (`:`, `?`), trailing dots, and casing so distinct
+    archive entries stay distinguishable in DB/UI. Never used directly as a disk path.
+    """
+    raw = unicodedata.normalize("NFC", name.replace("\\", "/"))
+    raw = re.sub(r"[\x00-\x1f]", "_", raw)
     parts = [p for p in PurePosixPath(raw).parts if p not in ("", "/", ".", "..")]
     if not parts:
         return "unnamed_file"
-    sanitized = [_sanitize_segment(p) for p in parts]
-    return "/".join(sanitized)
+    return "/".join(parts)
 
 
-def _safe_internal_cache_name(original_rel_name: str, sha256_hex: str) -> str:
+def _safe_internal_cache_name(
+    original_rel_name: str,
+    sha256_hex: str,
+    occurrence_index: int = 0,
+) -> str:
     """Generate a Windows-safe, collision-proof internal filename for disk cache.
 
-    Keyed by both `original_rel_name` and `sha256_hex` so:
-    - `a/report.pdf` and `b/report.pdf` never collide on disk (B02).
-    - `Report.pdf` and `report.pdf` never collide on case-insensitive NTFS (B02).
+    Keyed by `original_rel_name`, `sha256_hex`, and `occurrence_index` so:
+    - Duplicate exact ZIP names (`report.pdf` x2) stay distinct on disk (B02).
+    - `a/report.pdf` vs `b/report.pdf` and `Report.pdf` vs `report.pdf` never collide (B02).
+    - `foo:bar.txt` vs `foo?bar.txt` keep distinct display names and cache paths (M02).
     - Reserved names (`CON.txt`, `AUX.pdf`), long names, trailing dots are safe (M02).
     """
     leaf = PurePosixPath(original_rel_name.replace("\\", "/")).name
@@ -190,7 +192,7 @@ def _safe_internal_cache_name(original_rel_name: str, sha256_hex: str) -> str:
     if ascii_stem.upper() in _WINDOWS_RESERVED_STEMS:
         ascii_stem = f"_{ascii_stem}"
     identity_key = hashlib.sha256(
-        f"{original_rel_name}\0{sha256_hex}".encode()
+        f"{original_rel_name}\0{sha256_hex}\0{occurrence_index}".encode()
     ).hexdigest()[:16]
     max_stem = max(8, 80 - len(identity_key) - 1 - len(suffix))
     short_stem = ascii_stem[:max_stem].rstrip("._-") or "file"
@@ -450,7 +452,7 @@ def _scan_zip_assignment(
             raise ValueError(
                 f"File ZIP '{zip_path.name}' vượt giới hạn số entry ({len(infos)} > {max_zip_entries})."
             )
-        for info in infos:
+        for zip_idx, info in enumerate(infos):
             if info.is_dir():
                 continue
             if info.flag_bits & 0x1:
@@ -485,6 +487,9 @@ def _scan_zip_assignment(
                     filename="/".join(inner_parts),
                     source_type="zip",
                     zip_member=info.filename,
+                    zip_index=zip_idx,
+                    zip_crc=info.CRC,
+                    zip_size=info.file_size,
                 )
             )
     return entries, warnings
@@ -492,16 +497,28 @@ def _scan_zip_assignment(
 
 def _read_zip_member_limited(
     zf: zipfile.ZipFile,
-    member_name: str,
+    entry: _RawEntry,
     *,
     max_file_bytes: int,
     max_total_bytes: int,
     total_read_so_far: int,
 ) -> bytes:
-    """Stream-read a ZIP member counting actual decompressed bytes (M01, M03)."""
+    """Stream-read an exact ZipInfo entry by index (B02) with byte limits (M01, M03)."""
+    infos = zf.infolist()
+    if entry.zip_index is None or entry.zip_index >= len(infos):
+        raise ValueError(f"Mục ZIP không còn khớp chỉ mục: {entry.zip_member}")
+    info = infos[entry.zip_index]
+    if (
+        info.filename != entry.zip_member
+        or info.CRC != entry.zip_crc
+        or info.file_size != entry.zip_size
+    ):
+        raise ValueError(
+            f"Tệp ZIP đã thay đổi trong lúc đọc (mục #{entry.zip_index}: {entry.zip_member})."
+        )
     chunks: list[bytes] = []
     member_bytes = 0
-    with zf.open(member_name, "r") as handle:
+    with zf.open(info, "r") as handle:
         while True:
             chunk = handle.read(_READ_CHUNK_BYTES)
             if not chunk:
@@ -509,7 +526,7 @@ def _read_zip_member_limited(
             member_bytes += len(chunk)
             if member_bytes > max_file_bytes:
                 raise ValueError(
-                    f"Tệp '{member_name}' trong ZIP vượt giới hạn dung lượng ({max_file_bytes} bytes)."
+                    f"Tệp '{info.filename}' trong ZIP vượt giới hạn dung lượng ({max_file_bytes} bytes)."
                 )
             if total_read_so_far + member_bytes > max_total_bytes:
                 raise ValueError(
@@ -820,13 +837,14 @@ def import_offline_course_directory(
                     _ensure_safe_within(sub_cache_dir, cache_root, label="cache")
 
                     html_chunks: list[str] = []
-                    new_file_specs: list[tuple[str, str, int, str | None, int, Path]] = []
+                    new_file_specs: list[tuple[str, str, int, int, str | None, int, Path]] = []
+                    occurrence_counts: dict[tuple[str, str], int] = {}
                     for idx, entry in enumerate(entries):
                         if entry.source_type == "zip":
                             assert zip_handle is not None and entry.zip_member is not None
                             raw_bytes = _read_zip_member_limited(
                                 zip_handle,
-                                entry.zip_member,
+                                entry,
                                 max_file_bytes=max_file_bytes,
                                 max_total_bytes=max_total_bytes,
                                 total_read_so_far=total_zip_bytes_read,
@@ -842,9 +860,15 @@ def import_offline_course_directory(
                         ):
                             html_chunks.append(_decode_bytes_text(raw_bytes))
 
-                        orig_rel_name = _safe_rel_filename(entry.filename)
+                        orig_rel_name = _display_rel_filename(entry.filename)
                         digest = hashlib.sha256(raw_bytes).hexdigest()
-                        internal_name = _safe_internal_cache_name(orig_rel_name, digest)
+                        occ_key = (orig_rel_name, digest)
+                        occ_idx = occurrence_counts.get(occ_key, 0)
+                        occurrence_counts[occ_key] = occ_idx + 1
+
+                        internal_name = _safe_internal_cache_name(
+                            orig_rel_name, digest, occ_idx
+                        )
 
                         staged_path = staging_dir / f"{uuid4().hex}_{internal_name}"
                         staged_path.write_bytes(raw_bytes)
@@ -854,7 +878,15 @@ def import_offline_course_directory(
 
                         mime_type, _ = mimetypes.guess_type(orig_rel_name)
                         new_file_specs.append(
-                            (orig_rel_name, digest, len(raw_bytes), mime_type, idx, final_path)
+                            (
+                                orig_rel_name,
+                                digest,
+                                occ_idx,
+                                len(raw_bytes),
+                                mime_type,
+                                idx,
+                                final_path,
+                            )
                         )
 
                     new_onlinetext_html = "\n".join(html_chunks) if html_chunks else None
@@ -883,24 +915,28 @@ def import_offline_course_directory(
                             submission.final_feedback = None
                             submission.grade_status = "ungraded"
 
-                        existing_by_key = {
-                            (f.original_filename, f.sha256): f for f in existing_file_rows
-                        }
-                        new_keys = {(spec[0], spec[1]) for spec in new_file_specs}
-                        for old_row in existing_file_rows:
-                            if (old_row.original_filename, old_row.sha256) not in new_keys:
-                                db.delete(old_row)
+                        # B02/M02: match existing DB rows by ordered queue per (original_filename, sha256)
+                        # so duplicate exact ZIP names with identical bytes preserve every occurrence.
+                        existing_queues: dict[tuple[str, str | None], list[SubmissionFile]] = {}
+                        for old_row in sorted(
+                            existing_file_rows, key=lambda r: (r.page_order or 0, r.id or 0)
+                        ):
+                            existing_queues.setdefault(
+                                (old_row.original_filename, old_row.sha256), []
+                            ).append(old_row)
 
+                        matched_ids: set[int] = set()
                         for (
                             orig_rel_name,
                             digest,
+                            _occ_idx,
                             file_size,
                             mime_type,
                             idx,
                             final_path,
                         ) in new_file_specs:
-                            key = (orig_rel_name, digest)
-                            row = existing_by_key.get(key)
+                            queue = existing_queues.get((orig_rel_name, digest), [])
+                            row = queue.pop(0) if queue else None
                             if row is None:
                                 db.add(
                                     SubmissionFile(
@@ -914,8 +950,13 @@ def import_offline_course_directory(
                                     )
                                 )
                             else:
+                                matched_ids.add(row.id)
                                 row.local_path = str(final_path)
                                 row.page_order = idx
+
+                        for old_row in existing_file_rows:
+                            if old_row.id not in matched_ids:
+                                db.delete(old_row)
             finally:
                 if zip_handle is not None:
                     zip_handle.close()

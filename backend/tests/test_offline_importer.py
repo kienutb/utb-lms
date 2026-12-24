@@ -185,6 +185,42 @@ def test_b01_duplicate_names_never_auto_assigned(tmp_path: Path, reverse_order: 
     )
 
 
+def test_b02_exact_duplicate_zip_names_and_m02_display_names(tmp_path: Path) -> None:
+    """Exact codex-m1 reproduction: duplicate exact names + colliding sanitized names."""
+    course_dir = tmp_path / "DUPZIP-252"
+    course_dir.mkdir()
+    _create_participants_xlsx(course_dir / "participants.xlsx")
+
+    entries = [
+        ("report.pdf", b"first"),
+        ("report.pdf", b"last"),
+        ("foo:bar.txt", b"a"),
+        ("foo?bar.txt", b"a"),
+        ("same.txt", b"dup"),
+        ("same.txt", b"dup"),
+    ]
+    zip_path = course_dir / "252_COL-Bài tập-102.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for name, content in entries:
+            zf.writestr(f"Nguyễn Văn A_801_assignsubmission_file/{name}", content)
+
+    db = _make_session(tmp_path)
+    cache_dir = tmp_path / "cache"
+
+    for _attempt in range(2):
+        import_offline_course_directory(db, course_dir, storage_dir=cache_dir)
+        files = list(
+            db.execute(select(SubmissionFile).order_by(SubmissionFile.page_order)).scalars()
+        )
+        assert len(files) == len(entries)
+        assert len({f.local_path.lower() for f in files}) == len(entries)
+        for row, (expected_name, expected_bytes) in zip(files, entries, strict=True):
+            assert row.original_filename == expected_name
+            disk_bytes = Path(row.local_path).read_bytes()
+            assert disk_bytes == expected_bytes
+            assert hashlib.sha256(disk_bytes).hexdigest() == row.sha256
+
+
 def test_b02_and_m02_collisions_case_reserved_and_long_filenames(tmp_path: Path) -> None:
     course_dir = tmp_path / "COLLISION-252"
     course_dir.mkdir()

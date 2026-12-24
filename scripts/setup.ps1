@@ -28,9 +28,16 @@ function Resolve-ExternalVenv {
     }
 
     if ($env:UV_PROJECT_ENVIRONMENT) {
-        $resolvedTarget = [System.IO.Path]::GetFullPath($env:UV_PROJECT_ENVIRONMENT)
-        $repoPrefix = $RootPath.TrimEnd('\') + '\'
-        if ($resolvedTarget.Equals($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $resolvedTarget = [System.IO.Path]::GetFullPath($env:UV_PROJECT_ENVIRONMENT).TrimEnd('\')
+        $rootClean = $RepoRoot.TrimEnd('\')
+        $repoPrefix = $rootClean + '\'
+        $sharedRoot = 'D:\.venvs'
+        $leafName = Split-Path -Leaf $resolvedTarget
+        if ($resolvedTarget.Equals($sharedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $leafName.Equals('.venvs', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "UV_PROJECT_ENVIRONMENT khong duoc tro vao thu muc goc chua nhieu venv ($resolvedTarget). Hay chi dinh thu muc con, vi du D:\.venvs\utb-lms."
+        }
+        if ($resolvedTarget.Equals($rootClean, [System.StringComparison]::OrdinalIgnoreCase) -or
             $resolvedTarget.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "UV_PROJECT_ENVIRONMENT khong duoc nam ben trong repo ($resolvedTarget). Hay tro ra ngoai, vi du D:\.venvs\utb-lms."
         }
