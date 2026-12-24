@@ -54,8 +54,8 @@ Sau khi chạy:
 * **Chụp bài tự luận bằng điện thoại (cùng Wi-Fi LAN, khi bật `-EnableLanMobile`):** vào mục **Chấm tự luận ảnh** → bấm mở **QR** và quét bằng điện thoại (`http://<LAN_IP>:5173/mobile-upload/<token>`).
 
 ### Lưu ý về biến môi trường `.env`
-* Đang có hiệu lực ngay: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `APP_SECRET_KEY` (backend `config.py`) và `BACKEND_PORT`, `FRONTEND_PORT` (`scripts/dev.ps1` & Vite proxy).
-* Các biến `AI_DEFAULT_PROVIDER`, `GEMINI_MODEL_*`, `OPENAI_MODEL_*`, `AI_DEFAULT_ROUNDING_STEP`, `AI_MAX_CONCURRENCY`, `LMS_BASE_URL` trong `.env.example` hiện **đang đánh dấu dự kiến** cho `T03`/`T04`/`T06` — cấu hình provider/quality/rounding/concurrency hiện được chỉnh và lưu mã hóa qua trang **Cấu hình LMS & AI** (`PUT /api/v1/settings/ai`).
+* Tất cả biến trong `.env.example` đã được ánh xạ trực tiếp vào `backend/app/config.py` (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `AI_DEFAULT_PROVIDER`, `GEMINI_MODEL_*`, `OPENAI_MODEL_*`, `AI_DEFAULT_ROUNDING_STEP` [`0` / `0.25` / `0.5`], `AI_MAX_CONCURRENCY` [`1..10`], `LMS_BASE_URL`, `APP_SECRET_KEY`) và `scripts/dev.ps1` / Vite proxy (`BACKEND_PORT`, `FRONTEND_PORT`).
+* Cấu hình lưu qua trang **Cấu hình LMS & AI** (`PUT /api/v1/settings/ai`, mã hóa Fernet tại `backend/data/ai.enc`) sẽ ghi đè giá trị mặc định trong `.env`.
 
 ### Môi trường ảo `uv` dùng chung trên Máy 1
 `scripts/setup.ps1` và `scripts/dev.ps1` **bắt buộc dùng venv ngoài repo** (tự nhận diện khi tồn tại `D:\.venvs`, không tự tạo `.venv` trong mã nguồn và không sửa biến môi trường toàn cục):
