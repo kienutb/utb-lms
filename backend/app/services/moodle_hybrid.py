@@ -44,8 +44,13 @@ class HybridMoodleConnector:
             except MoodleError as error:
                 errors.append(error)
         if not (self.rest_enabled or self.session_enabled):
+            for error in errors:
+                if error.code == "LMS_AUTH_FAILED":
+                    raise error
             raise errors[-1] if errors else MoodleError("LMS_NOT_CONNECTED")
         return {
+            "connected": True,
+            "username": info.get("username"),
             "rest_enabled": self.rest_enabled,
             "session_enabled": self.session_enabled,
             "display_name": info.get("fullname"),
@@ -96,7 +101,13 @@ class HybridMoodleConnector:
         }
 
     async def download_file(self, url):
-        return await self._rest().download_file(url)
+        if self.rest_enabled:
+            try:
+                return await self._rest().download_file(url)
+            except MoodleError:
+                if not self.session_enabled:
+                    raise
+        return await self._web().download_file(url)
 
     async def save_grade(self, *args, **kwargs):
         return await self._rest().save_grade(*args, **kwargs)

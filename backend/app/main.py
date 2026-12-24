@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from importlib import import_module
 from pkgutil import iter_modules
@@ -59,6 +60,7 @@ async def http_error(request, exc):
 
 @app.exception_handler(Exception)
 async def internal_error(request, exc):
+    logging.getLogger(__name__).exception("Unhandled error")
     return error(500, "INTERNAL_ERROR", "Lỗi nội bộ.")
 
 

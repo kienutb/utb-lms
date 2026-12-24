@@ -13,7 +13,7 @@ pytestmark = pytest.mark.anyio
 async def test_rejected_form():
     def handle(req):
         return httpx.Response(
-            200, text='<form class="mform"><input name="sesskey" value="csrf"></form>'
+            200, text='<form class="mform"><input name="sesskey" value="csrf99"></form>'
         )
 
     async with MoodleSessionClient(
@@ -110,6 +110,12 @@ async def test_web_login_and_forms():
     def handle(req):
         path = req.url.path
         if path == "/login/index.php":
+            if req.url.params.get("testsession") == "9":
+                assert (
+                    req.method == "GET"
+                    and req.headers["cookie"] == "MoodleSession=mock"
+                )
+                return httpx.Response(303, headers={"Location": "/my/"})
             if req.method == "GET":
                 return httpx.Response(
                     200, text='<input name="logintoken" value="nonce">'
@@ -122,14 +128,14 @@ async def test_web_login_and_forms():
             return httpx.Response(
                 303,
                 headers={
-                    "Location": "/my/",
+                    "Location": "/login/index.php?testsession=9",
                     "Set-Cookie": "MoodleSession=mock; Path=/",
                 },
             )
         assert "MoodleSession=mock" in req.headers["cookie"]
         if path == "/my/":
             return httpx.Response(
-                200, text='<script>M.cfg={"sesskey":"csrf"};</script>'
+                200, text='<script>M.cfg={"sesskey":"csrf99"};</script>'
             )
         if path == "/my/courses.php":
             return httpx.Response(
@@ -138,7 +144,7 @@ async def test_web_login_and_forms():
         if path == "/course/view.php":
             return httpx.Response(200, text='<li id="section-2"><h3>Week</h3></li>')
         if path == "/mod/assign/view.php":
-            return httpx.Response(200, text="saved")
+            return httpx.Response(200, text='<div class="invalid-feedback">  \n </div>')
         assert path == "/course/modedit.php"
         if req.method == "GET":
             assert dict(req.url.params) in [
@@ -160,8 +166,8 @@ async def test_web_login_and_forms():
         session=MoodleSessionClient(BASE, transport=httpx.MockTransport(handle))
     ) as client:
         assert (await client.connect("teacher", "fake"))["session_enabled"]
-        assert client.session.sesskey == "csrf"
-        assert (await client.get_courses())[0]["id"] == 11
+        assert client.session.sesskey == "csrf99"
+        assert (await client.get_courses())[0]["shortname"] == "course_11"
         assert (await client.get_sections(11))[0]["section"] == 2
         assert await client.create_assignment(11, 2, "New", "hello") == {"cmid": 42}
         assert await client.update_assignment(42, "Edit") == {"cmid": 42}
@@ -179,12 +185,12 @@ async def test_fallback(enabled):
         assert req.headers["cookie"] == "MoodleSession=mock"
         if req.url.path == "/my/":
             return httpx.Response(
-                200, text='<a href="/login/logout.php?sesskey=csrf">Logout</a>'
+                200, text='<a href="/login/logout.php?sesskey=csrf99">Logout</a>'
             )
         assert req.url.params["id"] == "42"
         return httpx.Response(
             200,
-            text='<table class="generaltable"><tr data-userid="2"><td class="submissionstatussubmitted">OK</td><td><a href="/pluginfile.php/1/x">x</a></td></tr></table>',
+            text='<table class="generaltable"><tr data-userid="2"><td class="submissionstatussubmitted">OK</td><td class="assignsubmission_file"><a href="/pluginfile.php/1/x">x</a><a href="/pluginfile.php/1/assignfeedback_file/y">y</a></td></tr></table>',
         )
 
     transport = httpx.MockTransport(handle)
@@ -223,3 +229,206 @@ async def test_auth_errors():
     ) as client:
         with pytest.raises(MoodleError, match="LMS_AUTH_FAILED"):
             await client.login()
+
+
+async def test_warnings(caplog):
+    payload = {
+        "assignments": [],
+        "warnings": [{"warningcode": "3", "message": "No submissions"}],
+    }
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+    async with MoodleRestClient(BASE, "dummy", transport=transport) as client:
+        assert await client.get_submissions(1) == payload
+        assert (
+            "mod_assign_get_submissions" in caplog.text
+            and "No submissions" not in caplog.text
+        )
+        with pytest.raises(MoodleError):
+            await client.save_grade(1, 1, 2)
+
+
+@pytest.mark.parametrize("mode", ["session", "disabled", "failure"])
+async def test_download_fallback(mode):
+    def handle(req):
+        if req.url.path.startswith("/webservice/"):
+            assert mode != "session"
+            if req.method == "POST" and mode == "failure":
+                return httpx.Response(200, json={"userid": 9, "username": "teacher"})
+            return httpx.Response(200, json={"errorcode": "webservicedisabled"})
+        assert req.headers["cookie"] == "MoodleSessionutb=mock"
+        if req.url.path == "/my/":
+            return httpx.Response(200, text='{"sesskey":"abcdef"}')
+        if req.url.path == "/pluginfile.php/1/a":
+            return httpx.Response(303, headers={"Location": "/files/a"})
+        if req.url.path == "/files/a":
+            return httpx.Response(200, content=b"file")
+        return httpx.Response(302, headers={"Location": "/login/index.php"})
+
+    transport = httpx.MockTransport(handle)
+    rest = (
+        MoodleRestClient(BASE, "dummy", transport=transport)
+        if mode != "session"
+        else None
+    )
+    web = MoodleSessionClient(
+        BASE, " MoodleSessionutb=mock; Path=/", transport=transport
+    )
+    async with HybridMoodleConnector(rest, web) as client:
+        status = await client.connect()
+        assert status["connected"] and web.cookie == "mock"
+        if mode == "failure":
+            assert status["username"] == "teacher"
+        assert await client.download_file("/pluginfile.php/1/a") == b"file"
+        with pytest.raises(MoodleError, match="LMS_AUTH_FAILED"):
+            await client.download_file("/pluginfile.php/1/b")
+        with pytest.raises(MoodleError):
+            await client.download_file("/admin/")
+
+
+async def test_ajax_courses():
+    def handle(req):
+        if req.method == "GET":
+            return httpx.Response(200, text='{"sesskey":"abcdef"}')
+        assert (
+            req.url.path == "/lib/ajax/service.php"
+            and req.url.params["sesskey"] == "abcdef"
+        )
+        return httpx.Response(
+            200,
+            json=[
+                {"data": {"courses": [{"id": 3, "fullname": "Test", "shortname": "T"}]}}
+            ],
+        )
+
+    async with MoodleSessionClient(
+        BASE, "mock", transport=httpx.MockTransport(handle)
+    ) as web:
+        assert await web.get_courses() == [
+            {"id": 3, "fullname": "Test", "shortname": "T"}
+        ]
+        with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
+            await web.get_submissions(1)
+
+
+async def test_auth_priority():
+    def handle(req):
+        if req.method == "POST":
+            return httpx.Response(200, json={"errorcode": "invalidtoken"})
+        return httpx.Response(503)
+
+    transport = httpx.MockTransport(handle)
+    async with HybridMoodleConnector(
+        MoodleRestClient(BASE, "dummy", transport=transport),
+        MoodleSessionClient(BASE, "mock", transport=transport),
+    ) as client:
+        with pytest.raises(MoodleError, match="LMS_AUTH_FAILED") as exc:
+            await client.connect()
+        assert exc.value.moodle_errorcode == "invalidtoken"
+
+
+async def test_token_file():
+    def handle(req):
+        assert str(req.url) == BASE + "/tokenpluginfile.php/abc/1"
+        return httpx.Response(200, json={"errorcode": "sessionerror"})
+
+    async with MoodleRestClient(
+        BASE, "dummy", transport=httpx.MockTransport(handle)
+    ) as rest:
+        with pytest.raises(MoodleError, match="LMS_AUTH_FAILED"):
+            await rest.download_file("/tokenpluginfile.php/abc/1")
+        with pytest.raises(MoodleError):
+            rest.local_url("https://moodle.invalid:bad/file")
+
+
+def test_invalid_sesskey():
+    for value in ("null", "false", "true", "undefined", '"undefined"'):
+        assert parse_sesskey('{"sesskey":' + value + "}") is None
+
+
+@pytest.mark.parametrize("grade", [True, False, -1, float("nan"), float("inf")])
+async def test_bad_grade(grade):
+    async with MoodleRestClient(
+        BASE,
+        "dummy",
+        transport=httpx.MockTransport(lambda req: pytest.fail("unexpected request")),
+    ) as rest:
+        with pytest.raises(ValueError):
+            await rest.save_grade(1, 2, grade)
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        '<div class="alert-danger">Access denied</div>',
+        '<table class="generaltable"></table><div class="pagination"><a rel="next" href="?id=1&amp;action=grading">next</a></div>',
+    ],
+)
+async def test_grading_page_errors(html):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=html))
+    async with MoodleSessionClient(BASE, "mock", transport=transport) as web:
+        with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
+            await web.get_submissions(1)
+
+
+@pytest.mark.parametrize(
+    "html,code",
+    [
+        ('<body class="notloggedin">', "LMS_AUTH_FAILED"),
+        ('<div class="errorbox">', "LMS_REQUEST_FAILED"),
+        ('<div id="page-error">', "LMS_REQUEST_FAILED"),
+        ('<div class="alert-danger">', "LMS_REQUEST_FAILED"),
+    ],
+)
+async def test_html_download_errors(html, code):
+    def handle(req):
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        if req.url.path.endswith("attachment"):
+            headers["Content-Disposition"] = "attachment"
+        return httpx.Response(200, text=html, headers=headers)
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        with pytest.raises(MoodleError, match=code):
+            await web.download_file("/pluginfile.php/1/error")
+        assert await web.download_file("/pluginfile.php/1/attachment") == html.encode()
+
+
+async def test_grading_empty_and_partial():
+    empty = '<div class="gradingtable"><div class="emptytable">No records</div></div>'
+
+    def handle(req):
+        if req.url.params.get("id") == "2":
+            return httpx.Response(
+                200,
+                text='<table class="generaltable"><tr data-userid="9"></tr></table><div class="pagination"><a rel="next" href="?page=2">next</a></div>',
+            )
+        return httpx.Response(200, text=empty)
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        assert await web.get_submissions(1) == []
+        with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
+            await web.get_submissions(2)
+
+
+async def test_runtime_base_url(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "lms_base_url", BASE)
+    async with MoodleSessionClient() as web, MoodleRestClient(None) as rest:
+        assert web.base == rest.base == httpx.URL(BASE + "/")
+
+
+@pytest.mark.parametrize("attr", ['id="loginerrormessage"', 'class="alert-danger"'])
+async def test_login_error_stops_before_dashboard(attr):
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, text='<input name="logintoken" value="nonce">')
+        return httpx.Response(200, text=f"<div {attr}>Invalid login</div>")
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        with pytest.raises(MoodleError, match="LMS_AUTH_FAILED"):
+            await web.login("teacher", "mock")
+        assert web.sesskey is None
+    assert calls == [("GET", "/login/index.php"), ("POST", "/login/index.php")]

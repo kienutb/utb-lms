@@ -1,20 +1,28 @@
 """Moodle web forms and read-only grading table fallback."""
 
 import re
+from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
-from .moodle_rest import DEFAULT_URL, MoodleClient, MoodleError
+from .moodle_rest import MoodleClient, MoodleError, check_error
 
 
 def parse_sesskey(html):
     soup = BeautifulSoup(html, "html.parser")
     field = soup.select_one('[name="sesskey"][value]')
-    if field:
+    excluded = {"true", "false", "null", "undefined"}
+    if field and field["value"] and field["value"].lower() not in excluded:
         return field["value"]
-    match = re.search(r"""(?:["']?sesskey["']?\s*[:=]\s*["']?)([\w-]+)""", html)
-    return match[1] if match else None
+    for match in re.finditer(
+        r'"sesskey"\s*:\s*"([A-Za-z0-9_-]{6,})"|[?&]sesskey=([A-Za-z0-9_-]{6,})(?=[&#\s"\'<>]|$)',
+        unescape(html),
+    ):
+        value = match[1] or match[2]
+        if value.lower() not in excluded:
+            return value
+    return None
 
 
 def _query(url, key):
@@ -51,21 +59,28 @@ def _fields(form):
 
 
 class MoodleSessionClient(MoodleClient):
-    def __init__(self, base_url=DEFAULT_URL, cookie=None, *, transport=None):
+    def __init__(self, base_url=None, cookie=None, *, transport=None):
         super().__init__(base_url, transport=transport)
         self.sesskey = None
         if cookie:
-            self.http.cookies.set(
-                "MoodleSession",
-                cookie.removeprefix("MoodleSession="),
-                domain=self.base.host,
-            )
+            raw = cookie.strip().split(";", 1)[0].strip()
+            name, sep, value = raw.partition("=")
+            if not sep or not re.fullmatch(r"MoodleSession[\w-]*", name):
+                name, value = "MoodleSession", raw
+            self.http.cookies.set(name, value, domain=self.base.host)
 
     @property
     def cookie(self):
-        return self.http.cookies.get("MoodleSession")
+        return self.http.cookies.get("MoodleSession") or next(
+            (
+                c.value
+                for c in self.http.cookies.jar
+                if c.name.startswith("MoodleSession")
+            ),
+            None,
+        )
 
-    async def _page(self, path, *, data=None, params=None, login=False):
+    async def _follow(self, path, *, data=None, params=None, login=False):
         response = await self.request(
             "POST" if data is not None else "GET", path, data=data, params=params
         )
@@ -76,12 +91,47 @@ class MoodleSessionClient(MoodleClient):
                 "location"
             ):
                 raise MoodleError()
-            target = response.url.join(response.headers["location"])
+            target = self.local_url(
+                response.headers["location"], relative_to=response.url
+            )
             if target.path.endswith("/login/index.php") and not login:
                 raise MoodleError("LMS_AUTH_FAILED")
             response = await self.request("GET", target)
         else:
             raise MoodleError()
+        return response
+
+    async def download_file(self, url):
+        target = self.local_url(url)
+        prefix = self.base.path
+        if target.path.startswith(prefix + "webservice/pluginfile.php/"):
+            target = target.copy_with(
+                path=prefix + target.path[len(prefix + "webservice/") :]
+            ).copy_remove_param("token")
+        if not target.path.startswith(
+            (prefix + "pluginfile.php/", prefix + "tokenpluginfile.php/")
+        ):
+            raise MoodleError()
+        response = await self._follow(target)
+        if "content-disposition" not in response.headers:
+            kind = response.headers.get("content-type", "").lower()
+            if "text/html" in kind:
+                page = BeautifulSoup(response.text, "html.parser")
+                if page.select_one(
+                    'input[name="password"],#page-login-index,body.notloggedin'
+                ):
+                    raise MoodleError("LMS_AUTH_FAILED")
+                if page.select_one(".errorbox,#page-error,.alert-danger"):
+                    raise MoodleError()
+            if "application/json" in kind:
+                try:
+                    check_error(response.json())
+                except ValueError:
+                    raise MoodleError() from None
+        return response.content
+
+    async def _page(self, path, *, data=None, params=None, login=False):
+        response = await self._follow(path, data=data, params=params, login=login)
         soup = BeautifulSoup(response.text, "html.parser")
         if not login:
             if soup.select_one(
@@ -102,12 +152,20 @@ class MoodleSessionClient(MoodleClient):
             data = {"username": username, "password": password}
             if token:
                 data["logintoken"] = token["value"]
-            await self._page("login/index.php", data=data)
+            result, _ = await self._page("login/index.php", data=data, login=True)
+            if any(
+                banner.get_text(strip=True)
+                for banner in result.select("#loginerrormessage, .alert-danger")
+            ):
+                raise MoodleError("LMS_AUTH_FAILED")
         page, _ = await self._page("my/")
         if not self.sesskey:
             raise MoodleError("LMS_AUTH_FAILED")
         name = page.select_one(".usertext,.userbutton .username")
-        return {"fullname": name.get_text(strip=True) if name else None}
+        return {
+            "username": username,
+            "fullname": name.get_text(strip=True) if name else None,
+        }
 
     async def get_courses(self):
         page, _ = await self._page("my/courses.php")
@@ -117,8 +175,42 @@ class MoodleSessionClient(MoodleClient):
             if cid and cid.isdigit():
                 courses[int(cid)] = {
                     "id": int(cid),
+                    "shortname": link.get("data-shortname") or f"course_{cid}",
                     "fullname": link.get_text(" ", strip=True),
                 }
+        if courses:
+            return list(courses.values())
+        if not self.sesskey:
+            raise MoodleError("LMS_AUTH_FAILED")
+        method = "core_course_get_enrolled_courses_by_timeline_classification"
+        response = await self.request(
+            "POST",
+            "lib/ajax/service.php",
+            params={"sesskey": self.sesskey, "info": method},
+            json=[
+                {
+                    "index": 0,
+                    "methodname": method,
+                    "args": {"classification": "all", "limit": 0, "offset": 0},
+                }
+            ],
+        )
+        if response.is_redirect:
+            raise MoodleError("LMS_AUTH_FAILED")
+        try:
+            item = response.json()[0]
+            if item.get("error"):
+                check_error(item.get("exception"))
+                raise MoodleError()
+            for course in item["data"]["courses"]:
+                cid = int(course["id"])
+                courses[cid] = {
+                    "id": cid,
+                    "shortname": course.get("shortname") or f"course_{cid}",
+                    "fullname": course["fullname"],
+                }
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            raise MoodleError() from None
         return list(courses.values())
 
     async def get_sections(self, course_id):
@@ -177,13 +269,15 @@ class MoodleSessionClient(MoodleClient):
             "modulename",
             "module",
             "cancel",
+            "submitbutton2",
         }
         if protected.intersection(changes):
             raise ValueError("Reserved Moodle fields")
         data.update(changes, sesskey=self.sesskey, submitbutton="1")
         result, url = await self._page(path, data=data)
-        if not url.path.endswith("/mod/assign/view.php") or result.select_one(
-            ".invalid-feedback:not(:empty),.alert-danger"
+        if not url.path.endswith("/mod/assign/view.php") or any(
+            el.get_text(strip=True)
+            for el in result.select(".invalid-feedback,.alert-danger")
         ):
             raise MoodleError()
         cmid = _query(str(url), "id")
@@ -201,7 +295,17 @@ class MoodleSessionClient(MoodleClient):
             table = page.select_one(
                 ".gradingtable table,table.generaltable,table.gradingtable"
             )
-            if not table or url in seen:
+            if any(el.get_text(strip=True) for el in page.select(".alert-danger")):
+                raise MoodleError()
+            if not table:
+                # A missing later page must never turn into a successful partial sync.
+                empty = page.select_one(
+                    ".gradingtable .emptytable, .gradingtable .noentries, #page-mod-assign-grading .emptytable, [data-region='grading-table'] [data-region='empty-state']"
+                )
+                if not seen and empty:
+                    return []
+                raise MoodleError()
+            if url in seen:
                 raise MoodleError()
             seen.add(url)
             for row in table.select("tr"):
@@ -231,8 +335,11 @@ class MoodleSessionClient(MoodleClient):
                     else None
                 )
                 files = [
-                    str(self.local_url(url.join(a["href"])))
-                    for a in row.select('a[href*="pluginfile.php"]')
+                    str(self.local_url(a["href"], relative_to=url))
+                    for a in row.select(
+                        'td.assignsubmission_file a[href*="pluginfile.php/"], a[href*="pluginfile.php/"][href*="assignsubmission_file"]'
+                    )
+                    if "assignfeedback_file" not in a["href"]
                 ]
                 rows.append(
                     {
@@ -247,4 +354,6 @@ class MoodleSessionClient(MoodleClient):
             )
             if not link:
                 return rows
-            page, url = await self._page(url.join(link["href"]))
+            if len(seen) >= 100:
+                raise MoodleError()
+            page, url = await self._page(self.local_url(link["href"], relative_to=url))
