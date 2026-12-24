@@ -1,7 +1,9 @@
 import json
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
+from urllib.parse import parse_qs
 
+import httpx
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
@@ -15,6 +17,7 @@ from app.main import app
 from app.models import Assignment, Course, LMSConnection, Rubric, Student, Submission
 from app.routers import health, rubrics
 from app.schemas import AISettings
+from app.services import ai_grader, course_sync
 from app.services.ai_providers import gemini, openai_client
 from app.services.moodle_rest import MoodleError, MoodleRestClient
 from app.services.moodle_session import MoodleSessionClient
@@ -74,6 +77,11 @@ def env(tmp_path, monkeypatch):
         session.add(
             Assignment(id=1, course_id=1, title="Source", source="lms", max_grade=10)
         )
+
+    class TransportSession(MoodleSessionClient):
+        create_assignment = MoodleSessionClient.create_assignment
+        _page = MoodleSessionClient._page
+
     create = AsyncMock(return_value={"cmid": 41})
     read = AsyncMock(
         return_value={"courses": [{"id": 11, "assignments": [{"id": 88, "cmid": 41}]}]}
@@ -93,6 +101,7 @@ def env(tmp_path, monkeypatch):
     )
     try:
         yield NS(
+            session_type=TransportSession,
             client=TestClient(app),
             db=factory,
             create=create,
@@ -232,6 +241,9 @@ def test_saved_ai_config(env, monkeypatch):
     "extra",
     [
         {"max_grade": 0},
+        {"max_grade": 10.5},
+        {"max_grade": True},
+        {"max_grade": False},
         {"allow_file": False},
         {"sesskey": "fake"},
         {"open_at": "2026-02-01T00:00Z", "due_at": "2026-01-01T00:00Z"},
@@ -260,7 +272,9 @@ def test_clone_preflight(env, targets):
     env.create.assert_not_awaited()
 
 
-def test_clone(env):
+def test_clone(env, monkeypatch):
+    connected = Mock(wraps=course_sync.connected)
+    monkeypatch.setattr(course_sync, "connected", connected)
     env.create.side_effect = [{"cmid": 42}, {"cmid": 43}]
     result = env.client.post(CLONE, json={"target_course_ids": [2, 3]}).json()["data"]
     assert [(r["course_id"], r["title"], r["moodle_cmid"]) for r in result] == [
@@ -268,6 +282,111 @@ def test_clone(env):
         (3, "Source", 43),
     ]
     assert [c.args[0] for c in env.create.await_args_list] == [12, 13]
+    connected.assert_called_once()
+    for request in env.create.await_args_list:
+        point = request.kwargs["grade[modgrade_point]"]
+        assert isinstance(point, int) and point == 10
+
+
+@pytest.mark.parametrize("grade", [10, 10.0])
+def test_modedit_form(env, monkeypatch, grade):
+    posts = []
+
+    def respond(request):
+        if request.url.path == "/mod/assign/view.php":
+            return httpx.Response(200, text="<body>OK</body>")
+        assert request.url.path == "/course/modedit.php"
+        if request.method == "GET":
+            assert request.url.params["add"] == "assign"
+            return httpx.Response(
+                200,
+                text="""
+                <form class="mform" action="/course/modedit.php">
+                  <input type="hidden" name="sesskey" value="mock1234">
+                  <input type="hidden" name="modulename" value="assign">
+                  <input type="checkbox" name="duedate[enabled]" value="1" checked>
+                  <input name="grade[modgrade_point]" value="100">
+                </form>""",
+            )
+        posts.append(parse_qs(request.content.decode()))
+        return httpx.Response(303, headers={"Location": "/mod/assign/view.php?id=41"})
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        course_sync,
+        "MoodleSessionClient",
+        lambda cookie: env.session_type(cookie=cookie, transport=transport),
+    )
+    response = env.client.post(
+        LIST, json={"title": "Mock", "max_grade": grade, "due_at": None}
+    )
+    assert response.status_code == 200
+    assert len(posts) == 1
+    assert posts[0]["grade[modgrade_point]"] == ["10"]
+    assert posts[0]["duedate[enabled]"] == ["0"]
+
+
+@pytest.mark.parametrize("case", ["offline", "scale"])
+def test_invalid_clone(env, case):
+    with env.db.begin() as session:
+        if case == "offline":
+            session.get(Course, 3).source = "offline"
+        else:
+            session.get(Assignment, 1).max_grade = 0
+    response = env.client.post(CLONE, json={"target_course_ids": [2, 3]})
+    assert response.status_code == 422
+    env.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["title", "description"])
+def test_blank_criterion(env, field):
+    criteria = [{**CRITERION, field: " \t "}]
+    assert (
+        env.client.put(RUBRIC, json={**BODY, "criteria": criteria}).status_code == 422
+    )
+    env.google.return_value = NS(
+        text=json.dumps({"criteria": criteria}), usage_metadata=None
+    )
+    response = env.client.post(GENERATE, json=TASK)
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "AI_PROVIDER_ERROR"
+    env.chat.assert_not_called()
+
+
+def test_trim_names(env):
+    response = env.client.put(RUBRIC, json={**BODY, "name": "  Mock  "})
+    assert response.json()["data"]["name"] == "Mock"
+    assert rubrics.GenerateInput(**{**TASK, "title": "  Mock  "}).title == "Mock"
+
+
+def test_concurrent_grade_change(env, monkeypatch):
+    original = rubrics.validate_scores
+
+    def change_grade(criteria, maximum):
+        original(criteria, maximum)
+        with env.db.begin() as other:
+            other.get(Assignment, 1).max_grade = 20
+
+    monkeypatch.setattr(rubrics, "validate_scores", change_grade)
+    response = env.client.put(RUBRIC, json=BODY)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "CONFLICT"
+    with env.db() as session:
+        assert session.get(Assignment, 1).max_grade == 20
+        assert session.scalar(select(Rubric)) is None
+
+
+def test_gemini_failure_without_fallback_key(env, monkeypatch):
+    monkeypatch.setattr(
+        rubrics, "load_ai_settings", lambda: AISettings(gemini_api_key="fake-g")
+    )
+    monkeypatch.setattr(ai_grader, "time", NS(monotonic=lambda: 0, sleep=Mock()))
+    env.google.side_effect = APIError(503, {})
+    response = env.client.post(GENERATE, json={**TASK, "provider": "auto"})
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "AI_PROVIDER_ERROR"
+    assert env.google.call_count == 3
+    env.o.assert_not_called()
 
 
 def test_partial_clone(env):

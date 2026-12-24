@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from sqlalchemy import func, select
@@ -29,7 +30,7 @@ class AssignmentInput(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description_html: str | None = None
     section_number: int = Field(default=0, ge=0)
-    max_grade: float = Field(default=10, gt=0, strict=True)
+    max_grade: int = Field(default=10, ge=1, strict=True)
     category: Literal["attendance", "homework", "group", "midterm", "essay_photo"] = (
         "homework"
     )
@@ -38,6 +39,14 @@ class AssignmentInput(BaseModel):
     open_at: AwareDatetime | None = None
     due_at: AwareDatetime | None = None
     cutoff_at: AwareDatetime | None = None
+
+    @field_validator("max_grade", mode="before")
+    @classmethod
+    def accept_integral_real(cls, value):
+        # SQLite REAL returns integral point scales as floats when cloning.
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
 
     @model_validator(mode="after")
     def validate_form(self):
@@ -53,7 +62,7 @@ class AssignmentInput(BaseModel):
     def form_fields(self):
         fields = {
             "grade[modgrade_type]": "point",
-            "grade[modgrade_point]": self.max_grade,
+            "grade[modgrade_point]": int(self.max_grade),
             "assignsubmission_file_enabled": int(self.allow_file),
             "assignsubmission_onlinetext_enabled": int(self.allow_onlinetext),
         }
@@ -214,35 +223,35 @@ async def lookup_instance(client, course_id, cmid):
     return None
 
 
-async def publish(db, course_id, remote_id, body):
-    with lms_errors(db):
-        async with course_sync.connected(active(db)) as client:
-            result = await client.create_assignment(
-                remote_id,
-                body.section_number,
-                body.title,
-                body.description_html or "",
-                **body.form_fields(),
-            )
-            cmid = course_sync.positive(result["cmid"])
-            instance = await lookup_instance(client, remote_id, cmid)
-        item = Assignment(
-            course_id=course_id,
-            source="lms",
-            moodle_cmid=cmid,
-            moodle_assign_id=instance,
-            **body.model_dump(mode="json"),
-        )
-        db.add(item)
-        db.flush()
-        data = public(item)
-        db.commit()
-        return data
+async def publish(db, client, course_id, remote_id, body):
+    result = await client.create_assignment(
+        remote_id,
+        body.section_number,
+        body.title,
+        body.description_html or "",
+        **body.form_fields(),
+    )
+    cmid = course_sync.positive(result["cmid"])
+    item = Assignment(
+        course_id=course_id,
+        source="lms",
+        moodle_cmid=cmid,
+        moodle_assign_id=await lookup_instance(client, remote_id, cmid),
+        **body.model_dump(mode="json"),
+    )
+    db.add(item)
+    db.flush()
+    return public(item)
 
 
 @router.post("/courses/{course_id}/assignments")
 async def create(course_id: int, body: AssignmentInput, db: DB) -> ApiResponse[dict]:
-    return ApiResponse(data=await publish(db, course_id, target(db, course_id), body))
+    remote_id = target(db, course_id)
+    with lms_errors(db):
+        async with course_sync.connected(active(db)) as client:
+            data = await publish(db, client, course_id, remote_id, body)
+        db.commit()
+    return ApiResponse(data=data)
 
 
 @router.post("/assignments/{assignment_id}/clone")
@@ -265,14 +274,26 @@ async def clone(
             422, "VALIDATION_ERROR", "Bài gốc không phù hợp để tạo trên LMS."
         ) from None
     created = []
-    for key, remote_id in destinations.items():
-        try:
-            created.append(await publish(db, key, remote_id, template))
-        except HTTPException as exc:
-            if isinstance(exc.detail, ErrorDetail):
-                exc.detail.details.update(
-                    failed_course_id=key,
-                    created_course_ids=[a["course_id"] for a in created],
-                )
-            raise
+    key = ids[0]
+    try:
+        with lms_errors(db):
+            connection = active(db)
+            async with course_sync.connected(connection) as client:
+                for key, remote_id in destinations.items():
+                    data = await publish(db, client, key, remote_id, template)
+                    if key != ids[-1]:
+                        # Persist each success and any rotated cookie before the next write.
+                        course_sync.save_session(connection, client.session)
+                        db.commit()
+                        created.append(data)
+            # connected() persists the final session on normal exit.
+            db.commit()
+            created.append(data)
+    except HTTPException as exc:
+        if isinstance(exc.detail, ErrorDetail):
+            exc.detail.details.update(
+                failed_course_id=key,
+                created_course_ids=[a["course_id"] for a in created],
+            )
+        raise
     return ApiResponse(data=created)

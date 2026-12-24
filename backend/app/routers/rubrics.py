@@ -24,11 +24,13 @@ class Criterion(RubricCriterion):
     model_config = ConfigDict(
         extra="forbid", str_strip_whitespace=True, allow_inf_nan=False
     )
+    title: str = Field(min_length=1)
+    description: str = Field(min_length=1)
     max_score: float = Field(ge=0, strict=True)
 
 
 class RubricInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(min_length=1, pattern=r"\S")
     rounding_step: Literal[0, 0.25, 0.5] = 0.25
     prompt_instructions: str | None = None
@@ -116,7 +118,9 @@ def save_rubric(assignment_id: int, body: RubricInput, db: DB) -> ApiResponse[di
 
 
 class GenerateInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(
+        extra="forbid", allow_inf_nan=False, str_strip_whitespace=True
+    )
     title: str = Field(pattern=r"\S")
     description: str
     max_grade: float = Field(gt=0, strict=True)
