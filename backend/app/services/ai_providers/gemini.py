@@ -2,17 +2,7 @@ import httpx
 from google import genai
 from google.genai import errors, types
 
-from .base import Provider, ProviderError, Reply, TransientError
-
-
-def _retryable(exc: errors.APIError) -> bool:
-    code = exc.code or 0
-    return (
-        code in (408, 429)
-        or 500 <= code < 600
-        or exc.status == "RESOURCE_EXHAUSTED"
-        or (code == 404 and "model" in (exc.message or "").lower())
-    )
+from .base import FallbackOnlyError, Provider, ProviderError, Reply, TransientError
 
 
 class GeminiProvider(Provider):
@@ -43,8 +33,13 @@ class GeminiProvider(Provider):
                     (usage.candidates_token_count or 0) if usage else 0,
                 )
         except errors.APIError as exc:
-            if _retryable(exc):
+            code = exc.code or 0
+            if code in (408, 429) or 500 <= code < 600:
                 raise TransientError from None
+            if exc.status == "RESOURCE_EXHAUSTED" or (
+                code == 404 and "model" in (exc.message or "").lower()
+            ):
+                raise FallbackOnlyError from None
             raise ProviderError from None
         except (
             httpx.NetworkError,

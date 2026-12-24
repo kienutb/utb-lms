@@ -17,6 +17,10 @@ class TransientError(ProviderError):
     pass
 
 
+class FallbackOnlyError(TransientError):
+    """Switch provider without retrying this request locally."""
+
+
 class Output(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 

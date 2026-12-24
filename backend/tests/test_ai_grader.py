@@ -1,5 +1,6 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, call
 
@@ -129,10 +130,9 @@ def test_grade(sdk, provider, quality, model):
     [
         httpx.ConnectError("offline"),
         httpx.ReadTimeout("timeout"),
-        APIError(429, {}),
+        APIError(408, {}),
+        APIError(429, {"error": {"status": "RESOURCE_EXHAUSTED"}}),
         APIError(503, {}),
-        APIError(403, {"error": {"status": "RESOURCE_EXHAUSTED"}}),
-        APIError(404, {"error": {"message": "model not found"}}),
     ],
 )
 def test_fallback_after_ocr(sdk, error):
@@ -250,3 +250,156 @@ def test_shared_capacity(sdk):
             pool.map(lambda _: AIGraderService(config(concurrency=2)).ping(), range(6))
         )
     assert peak == 2 and len(results) == 6
+
+
+def test_auto_missing_keys(sdk, monkeypatch):
+    client = TestClient(app)
+    sdk.g.side_effect = APIError(503, {})
+    monkeypatch.setattr(
+        ai_settings, "load_ai_settings", lambda: AISettings(gemini_api_key="fake-g")
+    )
+    response = client.post(url, json={"provider": "auto"})
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "AI_PROVIDER_ERROR"
+    monkeypatch.setattr(
+        ai_settings, "load_ai_settings", lambda: AISettings(openai_api_key="fake-o")
+    )
+    response = client.post(url, json={"provider": "auto"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "AI_KEY_MISSING"
+    assert sdk.g.call_count == 3
+    sdk.o.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIError(403, {"error": {"status": "RESOURCE_EXHAUSTED"}}),
+        APIError(404, {"error": {"message": "model not found"}}),
+    ],
+)
+def test_immediate_fallback(sdk, error):
+    sdk.g.side_effect = error
+    sdk.o.return_value = openai_reply(Pong(status="ok"))
+    assert AIGraderService(config()).ping()["fallback_triggered"]
+    sdk.g.assert_called_once()
+    sdk.o.assert_called_once()
+    sdk.sleep.assert_not_called()
+
+
+def test_backoff_releases_capacity(sdk):
+    sleeping, resume = Event(), Event()
+
+    def pause(delay):
+        sleeping.set()
+        assert resume.wait(5)
+
+    sdk.sleep.side_effect = pause
+    reply = google_reply(Pong(status="ok"))
+    sdk.g.side_effect = [APIError(503, {}), reply, reply]
+    service = AIGraderService(config(concurrency=1))
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(service.ping)
+        try:
+            assert sleeping.wait(5)
+            assert pool.submit(service.ping).result(timeout=2)["provider"] == "gemini"
+        finally:
+            resume.set()
+        first.result(timeout=5)
+
+
+def test_limits_share_active_calls(sdk):
+    started, release, other = Event(), Event(), Event()
+
+    def hold(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return google_reply(Pong(status="ok"))
+
+    def next_call(**kwargs):
+        other.set()
+        return openai_reply(Pong(status="ok"))
+
+    sdk.g.side_effect = hold
+    sdk.o.side_effect = next_call
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(AIGraderService(config(concurrency=2)).ping)
+        try:
+            assert started.wait(5)
+            second = pool.submit(
+                AIGraderService(config(concurrency=1, provider="openai")).ping
+            )
+            assert not other.wait(0.2)
+        finally:
+            release.set()
+        first.result()
+        second.result()
+        assert other.is_set()
+
+
+@pytest.mark.parametrize("empty", [None, "", "  "])
+def test_empty_ocr_stops_assessment(sdk, empty):
+    sdk.g.return_value = google_reply(ocr.model_copy(update={"ocr_text": empty}))
+    with pytest.raises(ProviderError, match="OCR"):
+        AIGraderService(config()).grade(rubric=rubric, text="MOV A, B")
+    sdk.g.assert_called_once()
+    sdk.o.assert_not_called()
+
+
+def test_original_text_and_rubric_context(sdk):
+    original = "\tMOV A, B\r\n  ; giữ nguyên  \n"
+    sdk.g.side_effect = [google_reply(ocr), google_reply(assessment)]
+    AIGraderService(config()).grade(
+        rubric=rubric,
+        text=original,
+        prompt_instructions="Giải thích",
+        sample_answer="MOV A, B",
+    )
+    prompt = sdk.g.call_args.kwargs["contents"][0]
+    payload = json.loads(prompt[prompt.index("{") :])
+    assert payload["original_text"] == original
+    assert payload["prompt_instructions"] == "Giải thích"
+    assert payload["sample_answer"] == "MOV A, B"
+
+
+def test_decimal_sum_clamped_to_maximum(sdk):
+    items = [
+        rubric[0].model_copy(update={"criterion_id": key, "max_score": value})
+        for key, value in [("a", 0.1), ("b", 0.2)]
+    ]
+    data = assessment.model_dump()
+    data["criteria_scores"] = [
+        {"criterion_id": item.criterion_id, "score": item.max_score, "reasoning": "ok"}
+        for item in items
+    ]
+    sdk.g.side_effect = [google_reply(ocr), google_reply(Assessment(**data))]
+    grade = AIGraderService(config(rounding_step=0.5)).grade(rubric=items, text="mock")
+    assert grade.raw_total == grade.rounded_total == 0.3
+
+
+@pytest.mark.parametrize("mime", ["image/jpeg", "image/webp"])
+def test_image_mime(sdk, mime):
+    sdk.g.side_effect = [google_reply(ocr), google_reply(assessment)]
+    sdk.o.side_effect = [openai_reply(ocr), openai_reply(assessment)]
+    for provider in ("gemini", "openai"):
+        AIGraderService(config(provider=provider)).grade(
+            rubric=rubric, images=[ImageInput(b"mock", mime)]
+        )
+    assert sdk.g.call_args_list[0].kwargs["contents"][1].inline_data.mime_type == mime
+    content = sdk.o.call_args_list[0].kwargs["messages"][0]["content"]
+    assert content[1]["image_url"]["url"].startswith(f"data:{mime};base64,")
+
+
+@pytest.mark.parametrize("key", ["", " \t "])
+def test_blank_id(sdk, key):
+    with pytest.raises(ValueError):
+        AIGraderService(config()).grade(
+            rubric=[rubric[0].model_copy(update={"criterion_id": key})], text="mock"
+        )
+    sdk.g.assert_not_called()
+
+
+@pytest.mark.parametrize("score", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite(score):
+    with pytest.raises(ValueError):
+        round_score(score, 0)
