@@ -42,6 +42,7 @@ Xây dựng ứng dụng **Web App chạy cục bộ (local-first)** gồm Backe
   - Lộ trình & kiến trúc: `docs/PLAN.md`
   - Hợp đồng API, DB schema & AI output JSON: `docs/API_CONTRACT.md`
   - Bảng phân công & quyền sở hữu file song song: `docs/CODEX_TASKS.md`
+  - Quy trình phối hợp đa máy (2 máy, 2 AG, 2 Codex): `docs/MULTI_AGENT_PLAN.md`
 - **Ưu tiên AI Provider (bắt buộc)**:
   - **Primary**: **Google Gemini** (`google-genai` SDK; mặc định `gemini-2.5-flash` cho OCR/chấm nhanh, `gemini-2.5-pro` cho bài tự luận phức tạp/công thức toán).
   - **Secondary / Fallback**: **OpenAI** (`openai` SDK; `gpt-4o-mini` / `gpt-4o`).
@@ -51,12 +52,12 @@ Xây dựng ứng dụng **Web App chạy cục bộ (local-first)** gồm Backe
   - **Lớp 2 — Moodle Web Session** (cookie `MoodleSession` + `sesskey`, kèm hỗ trợ Playwright SSO khi cần): bắt buộc dùng để **tạo/sửa/nhân bản bài tập (`mod_assign`)** qua `/course/modedit.php?add=assign` và làm dự phòng khi admin trường tắt Web Services.
 - **Chuẩn phản hồi API**: Mọi endpoint `/api/v1/*` phải tuân thủ envelope `{ "ok": true, "data": ... }` / `{ "ok": false, "error": { "code", "message", "details" } }` quy định trong `docs/API_CONTRACT.md`.
 
-## 5. Co-Development Workflow (Codex & Antigravity)
+## 5. Co-Development Workflow (Multi-Machine: 2 AG + 2 Codex)
 
-1. Đọc `docs/PLAN.md`, `docs/API_CONTRACT.md`, và `docs/CODEX_TASKS.md` trước khi viết code.
-2. Chỉ nhận một task có trạng thái `TODO` và đã hoàn thành tất cả `Depends On` trong `docs/CODEX_TASKS.md`. Đổi trạng thái thành `IN_PROGRESS` (ghi rõ agent đang làm) trước khi sửa file.
-3. **Chỉ chỉnh sửa các file/thư mục nằm trong mục `Owned Paths` của task đó** để tránh xung đột khi Antigravity và Codex làm việc song song. Nếu cần sửa `docs/API_CONTRACT.md`, ghi đề xuất thay đổi rõ ràng trước khi code.
-4. Không tạo file tạm ngoài repo; dữ liệu runtime (SQLite, cache bài nộp, ảnh upload) lưu trong `backend/data/` hoặc `data/` (đã có trong `.gitignore`).
-5. Chạy đầy đủ `Verification Command` của task, sửa hết lỗi trước khi chuyển trạng thái task sang `DONE` và báo cáo ngắn gọn những file đã tạo/sửa + kết quả kiểm thử.
-6. **Quy ước Git branch & PR**: Tách nhánh riêng theo task từ `main` (ví dụ: `codex/t01-backend-scaffold`, `feat/t02-frontend-scaffold`). Giữ mỗi commit/PR gọn trong phạm vi `Owned Paths` của task tương ứng.
+1. Đọc `docs/PLAN.md`, `docs/API_CONTRACT.md`, `docs/CODEX_TASKS.md`, và `docs/MULTI_AGENT_PLAN.md` trước khi viết code.
+2. **Cách ly worktree bắt buộc**: mỗi agent (`ag-m1`, `codex-m1`, `ag-m2`, `codex-m2`) chạy trên một `git worktree` riêng biệt — không chạy AG và Codex cùng trỏ vào 1 thư mục làm việc. Máy phụ (`m2`) **KHÔNG** chứa dữ liệu sinh viên thật hoặc `.env` thật.
+3. **Nhận việc (Claim) bằng Git branch**: kiểm tra `git ls-remote --heads origin "*tXX*"`, tách nhánh `feat/<agent_id>/tXX-<slug>` từ `origin/main` mới nhất và đẩy ngay empty claim commit (`claim(TXX): <agent_id> start`). **KHÔNG sửa `docs/CODEX_TASKS.md` trong feature PR** (chỉ Integrator `ag-m1` cập nhật khi đóng Wave) để tránh merge conflict.
+4. **Chỉ chỉnh sửa các file/thư mục nằm trong mục `Owned Paths` của task đó**. Không tự ý sửa `backend/app/main.py` (dùng auto-discovery router), `frontend/src/App.tsx` (dùng route stubs dựng sẵn), hoặc lockfile nếu chưa báo Integrator. Nếu cần sửa `docs/API_CONTRACT.md`, mở PR riêng `[CONTRACT]` trước.
+5. Không tạo file tạm ngoài repo; dữ liệu runtime (SQLite, cache bài nộp, ảnh upload) lưu trong `backend/data/` hoặc `data/` (đã có trong `.gitignore`).
+6. Chạy đầy đủ `Verification Command` của task, sửa hết lỗi trước khi mở PR vào `main` với tiêu đề `[TXX] <tên ngắn>` và báo cáo ngắn gọn những file đã tạo/sửa + kết quả kiểm thử.
 7. Khi commit, không dùng `git add -A` nếu chưa kiểm tra `git status` đảm bảo không dính file dữ liệu sinh viên hay `.env`.

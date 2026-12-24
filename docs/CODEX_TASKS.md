@@ -1,6 +1,6 @@
 # Codex & Antigravity Parallel Task Board (`T01`–`T20`)
 
-> Quy tắc: Trước khi sửa file, đổi trạng thái task từ `TODO` -> `IN_PROGRESS (<tên agent>)`. **Chỉ sửa các file trong `Owned Paths`**. Sau khi pass `Verification Command`, đổi sang `DONE`.
+> Quy tắc: Xem quy trình chạy song song 4 agent (2 máy · 2 AG · 2 Codex) tại [MULTI_AGENT_PLAN.md](./MULTI_AGENT_PLAN.md). Trong chế độ đa agent, nhận việc bằng nhánh claim `feat/<agent_id>/tXX-<slug>` trên GitHub; **KHÔNG sửa trực tiếp bảng trạng thái trong file này ở các PR song song** (chỉ Integrator `ag-m1` cập nhật sau khi merge xong mỗi Wave). **Chỉ sửa các file trong `Owned Paths`**.
 
 Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 
@@ -36,6 +36,8 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `backend/tests/test_health.py`
 * **Acceptance Criteria:**
   * Dự án dùng `uv`, `requires-python = ">=3.12,<3.14"` (tạo `.venv` bằng Python `3.13` nếu có).
+  * Khai báo sẵn **toàn bộ dependency backend dự kiến** trong `backend/pyproject.toml` (`fastapi`, `uvicorn`, `sqlalchemy`, `pydantic`, `pydantic-settings`, `httpx`, `beautifulsoup4`, `google-genai`, `openai`, `pillow`, `pymupdf`, `python-docx`, `openpyxl`, `qrcode`, `cryptography`, `python-multipart`, `pytest`, `respx`, `ruff`) để các agent song song không sửa lockfile.
+  * `backend/app/main.py` cài đặt **auto-discovery router loader** (tự quét `backend/app/routers/*.py` export `router: APIRouter`) để các task sau không phải sửa `main.py`.
   * Khai báo đủ 11 bảng SQLite trong `models.py` khớp 100% `docs/API_CONTRACT.md`.
   * Pydantic v2 schemas cho envelope (`ApiResponse`, `ApiError`), `RubricCriterion`, `AIGradeResultPayload`.
   * `security.py` hỗ trợ mã hóa/giải mã Fernet với key sinh tự động lưu trong `backend/data/.secret.key` (hoặc env `APP_SECRET_KEY`).
@@ -51,11 +53,11 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 * **Owned Paths:**
   * `frontend/**` (khởi tạo toàn bộ cấu trúc Vite, Tailwind, router, layout, API client, types)
 * **Acceptance Criteria:**
-  * Dùng React + Vite + TypeScript + Tailwind CSS + `@tanstack/react-query` + `react-router-dom` + `lucide-react`.
+  * Dùng React + Vite + TypeScript + Tailwind CSS + `@tanstack/react-query` + `react-router-dom` + `lucide-react` + `zod` (khai báo sẵn toàn bộ deps dự kiến để tránh conflict `package-lock.json`).
   * Proxy dev `/api` -> `http://localhost:8000` trong `vite.config.ts`.
   * `src/types/api.ts` khớp 1-1 với `docs/API_CONTRACT.md` (envelope, course, student, assignment, rubric, submission, `AIGradeResultPayload`, photo batch).
   * `src/api/client.ts` tự unwrap envelope `{ ok, data, error }` và throw error có `code`, `message`.
-  * Layout sidebar tiếng Việt gọn gàng gồm các route skeleton: `/`, `/settings`, `/courses`, `/courses/:id`, `/assignments/:id/grade`, `/photo-essays`, `/mobile-upload/:token`.
+  * Layout sidebar tiếng Việt gọn gàng và **dựng sẵn lazy route stubs** cho cả 9 trang (`DashboardPage`, `SettingsPage`, `CoursesPage`, `CourseDetailPage`, `AssignmentsPage`, `GradingWorkbenchPage`, `PhotoEssaysPage`, `MobileUploadPage`, `GradebookPage`) để các task UI sau không cần sửa `App.tsx`.
   * Không sửa bất kỳ file nào ngoài `frontend/`.
 * **Verification Command:**
   * `Set-Location frontend; npm.cmd install; npm.cmd run build`
@@ -131,7 +133,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 * **Acceptance Criteria:**
   * Đầy đủ endpoints mục 4.2 của `docs/API_CONTRACT.md`: `POST /lms/connect`, `GET /lms/status`, `GET /lms/courses`, `POST /lms/courses/{id}/sync`, `POST /lms/import-offline`.
   * Tải & cache file bài nộp chống trùng lặp bằng `sha256`.
-  * Đăng ký router vào `backend/app/main.py` (chỉ thêm dòng include router, phối hợp tránh đụng `T01`).
+  * Chỉ tạo/sửa file router `backend/app/routers/lms.py` (auto-discovery trong `main.py` tự nạp, **không sửa `main.py`**).
 * **Verification Command:**
   * `Set-Location backend; uv run pytest tests/test_lms_router.py`
 
@@ -287,9 +289,10 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 * **Depends On:** `T04`, `T11`
 * **Owned Paths:**
   * `backend/app/services/grade_sync.py`
+  * `backend/app/routers/sync.py`
   * `backend/tests/test_grade_sync.py`
 * **Acceptance Criteria:**
-  * Thêm routes `POST /assignments/{id}/push-grades` & `GET /assignments/{id}/sync-logs` (có thể đặt router riêng `backend/app/routers/sync.py`).
+  * Thêm routes `POST /assignments/{id}/push-grades` & `GET /assignments/{id}/sync-logs` trong `backend/app/routers/sync.py` (tự nạp qua auto-discovery, **không sửa `main.py`**).
   * Mặc định `dry_run=True` để trả bảng preview (`previous_lms_grade` vs `new_grade`).
   * Chỉ cho phép đẩy bản ghi `grade_status == "approved"`; nếu gọi thật với bản ghi chưa duyệt thì trả `PUSH_NOT_APPROVED`.
   * Hỗ trợ đẩy qua `rest_api` (`mod_assign_save_grades`) và fallback `web_session`, ghi đầy đủ vào `grade_sync_logs`.
