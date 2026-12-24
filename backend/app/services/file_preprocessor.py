@@ -14,6 +14,7 @@ Supports:
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 import re
@@ -23,6 +24,7 @@ import unicodedata
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from typing import Literal
 from uuid import uuid4
 
@@ -44,6 +46,9 @@ DEFAULT_MAX_ZIP_ENTRIES = 500
 DEFAULT_MAX_ZIP_FILE_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
 DEFAULT_MAX_DOCX_IMAGES = 20
+DEFAULT_MAX_DOCX_ENTRIES = 500
+DEFAULT_MAX_DOCX_FILE_BYTES = 25 * 1024 * 1024
+DEFAULT_MAX_DOCX_TOTAL_BYTES = 100 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -171,13 +176,46 @@ def _safe_cache_name(source_label: str, suffix: str, *, key_extra: str = "") -> 
     return f"{digest}_{short_stem}{clean_suffix}"
 
 
-def _decode_text_bytes(raw: bytes) -> str:
+def _decode_text_bytes(raw: bytes, *, truncated: bool = False) -> str:
+    """Decode text bytes cleanly; preserve complete UTF-8 prefix when truncated (M02)."""
+    if truncated:
+        encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+        try:
+            return decoder.decode(raw, final=False)
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "utf-8", "cp1258", "latin-1"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+            temp_path = Path(handle.name)
+            handle.write(data)
+        temp_path.replace(target)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _file_matches_digest(path: Path, expected_size: int, expected_sha256: str) -> bool:
+    if _is_reparse_point(path) or not path.is_file():
+        return False
+    try:
+        if path.stat().st_size != expected_size:
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha256
+    except OSError:
+        return False
 
 
 def strip_html_safely(html: str) -> str:
@@ -244,19 +282,37 @@ def preprocess_image(
 
     chosen_format = output_format
     if chosen_format == "auto":
-        chosen_format = "png" if source_path.suffix.lower() == ".png" else "jpeg"
+        label_ext = Path(label.replace("\\", "/")).suffix.lower()
+        src_ext = source_path.suffix.lower()
+        chosen_format = "png" if (label_ext or src_ext) == ".png" else "jpeg"
 
     raw_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    # H01: include every output-affecting parameter in the cache filename key.
+    cache_key = (
+        f"img:{page_index}:{raw_hash}:d={max_dimension}:c={contrast_factor}"
+        f":f={chosen_format}:q={jpeg_quality if chosen_format == 'jpeg' else 0}"
+    )
     if chosen_format == "png":
         ext = ".png"
         mime = "image/png"
-        out_path = output_dir / _safe_cache_name(label, ext, key_extra=f"{page_index}:{raw_hash}")
-        img.save(out_path, format="PNG", optimize=True)
+        out_path = output_dir / _safe_cache_name(label, ext, key_extra=cache_key)
+        save_kwargs = {"format": "PNG", "optimize": True}
     else:
         ext = ".jpg"
         mime = "image/jpeg"
-        out_path = output_dir / _safe_cache_name(label, ext, key_extra=f"{page_index}:{raw_hash}")
-        img.save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
+        out_path = output_dir / _safe_cache_name(label, ext, key_extra=cache_key)
+        save_kwargs = {"format": "JPEG", "quality": jpeg_quality, "optimize": True}
+
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=output_dir, suffix=ext, delete=False) as handle:
+            temp_path = Path(handle.name)
+        img.save(temp_path, **save_kwargs)
+        temp_path.replace(out_path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
     return PreprocessedImage(
         path=out_path,
@@ -274,9 +330,12 @@ def preprocess_pdf(
     *,
     max_pages: int = DEFAULT_MAX_PDF_PAGES,
     max_dimension: int = DEFAULT_MAX_IMAGE_DIM,
+    source_name: str | None = None,
 ) -> PreprocessedDocument:
     """Render up to `max_pages` PDF pages to PNG and extract selectable text."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    label = source_name or source_path.name
+    label_stem = Path(label.replace("\\", "/")).stem or source_path.stem
     doc = pymupdf.open(source_path)
     images: list[PreprocessedImage] = []
     text_parts: list[str] = []
@@ -303,13 +362,14 @@ def preprocess_pdf(
             matrix = pymupdf.Matrix(scale, scale)
             pix = page.get_pixmap(matrix=matrix, alpha=False)
 
+            # H01: key rendered PNG by content hash, page index, max_dimension, and page cap.
             out_name = _safe_cache_name(
-                f"{source_path.stem}_page_{idx + 1}",
+                f"{label_stem}_page_{idx + 1}",
                 ".png",
-                key_extra=f"{pdf_hash}:{idx}",
+                key_extra=f"pdf:{pdf_hash}:{idx}:d={max_dimension}:p={limit}",
             )
             out_path = output_dir / out_name
-            pix.save(str(out_path))
+            _atomic_write_bytes(out_path, pix.tobytes("png"))
             images.append(
                 PreprocessedImage(
                     path=out_path,
@@ -317,7 +377,7 @@ def preprocess_pdf(
                     width=pix.width,
                     height=pix.height,
                     page_index=idx,
-                    source_name=f"{source_path.name}#page={idx + 1}",
+                    source_name=f"{label}#page={idx + 1}",
                 )
             )
             page_text = (page.get_text("text") or "").strip()
@@ -447,11 +507,16 @@ def inspect_and_extract_zip(
                 report.safe_entries.append(display_name)
 
         for staged_path, final_path, display_name, size, digest in staged:
-            if not final_path.exists():
+            if final_path.exists():
+                # H02: reuse cached file ONLY when regular file inside root matches size & SHA-256.
+                _ensure_within_root(final_path, output_dir)
+                if _file_matches_digest(final_path, size, digest):
+                    staged_path.unlink(missing_ok=True)
+                else:
+                    staged_path.replace(final_path)
+            else:
                 shutil.move(str(staged_path), str(final_path))
                 promoted.append(final_path)
-            else:
-                staged_path.unlink(missing_ok=True)
             report.extracted_files.append(
                 ZipExtractedFile(
                     original_filename=display_name,
@@ -470,6 +535,41 @@ def inspect_and_extract_zip(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _validate_docx_package(
+    source_path: Path,
+    *,
+    max_entries: int,
+    max_file_bytes: int,
+    max_total_bytes: int,
+) -> None:
+    """M01: Inspect and stream-verify the entire DOCX ZIP (incl. XML) BEFORE opening DocxDocument."""
+    total_bytes = 0
+    with zipfile.ZipFile(source_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(
+                f"DOCX vượt giới hạn số entry ({len(infos)} > {max_entries})."
+            )
+        for info in infos:
+            if info.is_dir():
+                continue
+            if info.flag_bits & 0x1:
+                raise ValueError(f"DOCX chứa mục được mã hóa mật khẩu: {info.filename}")
+            is_safe, reason = _is_safe_zip_member(info)
+            if not is_safe:
+                raise ValueError(
+                    f"DOCX chứa đường dẫn không an toàn: {info.filename} ({reason})"
+                )
+            raw = _read_zip_info_limited(
+                zf,
+                info,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max_total_bytes,
+                total_read_so_far=total_bytes,
+            )
+            total_bytes += len(raw)
+
+
 def preprocess_docx(
     source_path: Path,
     output_dir: Path,
@@ -477,9 +577,21 @@ def preprocess_docx(
     max_images: int = DEFAULT_MAX_DOCX_IMAGES,
     max_dimension: int = DEFAULT_MAX_IMAGE_DIM,
     max_image_bytes: int = DEFAULT_MAX_ZIP_FILE_BYTES,
+    max_entries: int = DEFAULT_MAX_DOCX_ENTRIES,
+    max_file_bytes: int = DEFAULT_MAX_DOCX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_DOCX_TOTAL_BYTES,
+    source_name: str | None = None,
 ) -> PreprocessedDocument:
     """Extract ordered paragraphs/tables and embedded images from a `.docx` file."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    label = source_name or source_path.name
+    # M01: Validate full archive before invoking python-docx parser.
+    _validate_docx_package(
+        source_path,
+        max_entries=max_entries,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+    )
     doc = DocxDocument(str(source_path))
     blocks: list[str] = []
     warnings: list[str] = []
@@ -543,7 +655,7 @@ def preprocess_docx(
                         output_dir,
                         max_dimension=max_dimension,
                         page_index=out_idx,
-                        source_name=f"{source_path.name}#media={Path(info.filename).name}",
+                        source_name=f"{label}#media={Path(info.filename).name}",
                     )
                     images.append(processed)
                 except ValueError as exc:
@@ -571,10 +683,11 @@ def preprocess_text_file(
     with source_path.open("rb") as handle:
         raw = handle.read(max_bytes + 1)
     warnings: list[str] = []
-    if len(raw) > max_bytes:
+    truncated = len(raw) > max_bytes
+    if truncated:
         raw = raw[:max_bytes]
         warnings.append(f"Tệp văn bản vượt giới hạn {max_bytes} bytes và đã được cắt bớt.")
-    decoded = _decode_text_bytes(raw)
+    decoded = _decode_text_bytes(raw, truncated=truncated)
     text_content = strip_html_safely(decoded) if is_html else unicodedata.normalize("NFC", decoded)
     return PreprocessedDocument(
         source_path=source_path,
@@ -589,10 +702,16 @@ def preprocess_submission_file(
     output_dir: str | Path,
     *,
     allowed_root: str | Path | None = None,
+    original_filename: str | None = None,
     max_dimension: int = DEFAULT_MAX_IMAGE_DIM,
     max_pdf_pages: int = DEFAULT_MAX_PDF_PAGES,
 ) -> PreprocessedDocument:
-    """Dispatch preprocessing cleanly by file extension with containment guards."""
+    """Dispatch preprocessing cleanly by file extension with containment guards.
+
+    `original_filename` is used ONLY for extension detection and display labels when
+    reading extensionless content-addressed cache paths from T06 (B01); it is never
+    used to open files, construct output paths, or bypass `allowed_root`.
+    """
     src = Path(source_path)
     out = Path(output_dir)
     if _is_reparse_point(src):
@@ -602,14 +721,30 @@ def preprocess_submission_file(
     if not src.is_file():
         raise FileNotFoundError(f"Không tìm thấy tệp đầu vào: {src}")
 
+    display_label = (
+        _display_rel_filename(original_filename) if original_filename else src.name
+    )
     ext = src.suffix.lower()
+    if not ext and original_filename:
+        ext = Path(PurePosixPath(display_label).name).suffix.lower()
+
     if ext in IMAGE_EXTENSIONS:
-        img = preprocess_image(src, out, max_dimension=max_dimension)
+        img = preprocess_image(
+            src, out, max_dimension=max_dimension, source_name=display_label
+        )
         return PreprocessedDocument(source_path=src, kind="image", images=[img])
     if ext == ".pdf":
-        return preprocess_pdf(src, out, max_pages=max_pdf_pages, max_dimension=max_dimension)
+        return preprocess_pdf(
+            src,
+            out,
+            max_pages=max_pdf_pages,
+            max_dimension=max_dimension,
+            source_name=display_label,
+        )
     if ext == ".docx":
-        return preprocess_docx(src, out, max_dimension=max_dimension)
+        return preprocess_docx(
+            src, out, max_dimension=max_dimension, source_name=display_label
+        )
     if ext in HTML_EXTENSIONS:
         return preprocess_text_file(src, is_html=True)
     if ext in TEXT_EXTENSIONS:
@@ -626,5 +761,5 @@ def preprocess_submission_file(
     return PreprocessedDocument(
         source_path=src,
         kind="unsupported",
-        warnings=[f"Định dạng chưa được hỗ trợ tự động: '{ext or src.name}'."],
+        warnings=[f"Định dạng chưa được hỗ trợ tự động: '{ext or display_label}'."],
     )
