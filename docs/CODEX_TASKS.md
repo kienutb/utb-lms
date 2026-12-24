@@ -159,7 +159,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 ## Sprint 3 — Assignment Creation & Rubric Management
 
 ### `T08` — Assignment Creator, Multi-class Cloner & Rubric API
-* **Status:** `TODO`
+* **Status:** `DONE` (`codex-m1`, merged into `main` at `0772c6d`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T03`, `T04`, `T06`
 * **Owned Paths:**
@@ -300,7 +300,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv run pytest tests/test_grade_sync.py`
 
 ### `T17` — UTB 3-Sheet Excel Exporter (`DTP`, `DD`, `All`)
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main` at `beb0c14`)
 * **Suggested Owner:** Codex
 * **Depends On:** `T01`
 * **Owned Paths:**
