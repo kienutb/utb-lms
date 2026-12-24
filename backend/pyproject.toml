@@ -1,0 +1,16 @@
+[project]
+name = "utb-lms"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115", "uvicorn", "sqlalchemy>=2", "pydantic>=2",
+    "pydantic-settings", "httpx", "beautifulsoup4", "google-genai",
+    "openai", "pillow", "pymupdf", "python-docx", "openpyxl",
+    "qrcode", "cryptography", "python-multipart",
+]
+
+[dependency-groups]
+dev = ["pytest", "respx", "ruff"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
