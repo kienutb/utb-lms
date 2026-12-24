@@ -138,7 +138,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
   * `Set-Location backend; uv run pytest tests/test_lms_router.py`
 
 ### `T07` — Frontend LMS Login, AI Settings, Courses & Submissions UI
-* **Status:** `TODO`
+* **Status:** `DONE` (`ag-m1`, merged into `main`, awaiting backend `T06` for live LMS sync)
 * **Suggested Owner:** Antigravity
 * **Depends On:** `T02`, `T06`
 * **Owned Paths:**

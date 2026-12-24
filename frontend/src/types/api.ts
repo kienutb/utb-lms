@@ -49,37 +49,32 @@ export type PhotoBatchStatus = 'uploading' | 'matching' | 'ready' | 'grading' | 
 
 export interface HealthStatus {
   status: 'ok' | 'degraded';
-  app_version: string;
-  db_ready: boolean;
+  db: string;
+  version: string;
   ai: {
-    default_provider: AIProviderName;
-    gemini_configured: boolean;
-    openai_configured: boolean;
+    has_gemini_api_key: boolean;
+    has_openai_api_key: boolean;
   };
 }
 
 export interface AISettings {
-  default_provider: AIProviderName;
-  gemini_model_fast: string;
-  gemini_model_accurate: string;
-  openai_model_fast: string;
-  openai_model_accurate: string;
-  default_rounding_step: RoundingStep;
-  max_concurrency: number;
+  provider: AIProviderName;
+  quality: AIQuality;
+  rounding_step: RoundingStep;
+  concurrency: number;
+  gemini_model: string;
+  openai_model: string;
   gemini_api_key_masked: string | null;
   openai_api_key_masked: string | null;
 }
 
 export interface AISettingsUpdateRequest {
-  default_provider?: AIProviderName;
+  provider?: AIProviderName;
+  quality?: AIQuality;
+  rounding_step?: RoundingStep;
+  concurrency?: number;
   gemini_api_key?: string;
   openai_api_key?: string;
-  gemini_model_fast?: string;
-  gemini_model_accurate?: string;
-  openai_model_fast?: string;
-  openai_model_accurate?: string;
-  default_rounding_step?: RoundingStep;
-  max_concurrency?: number;
 }
 
 export interface LMSConnectionStatus {

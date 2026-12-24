@@ -296,9 +296,9 @@ Schema này dùng chung cho **Gemini Structured Output** (`response_schema`) và
 ### 4.1. Health & AI Settings
 | Method | Path | Mô tả |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Trạng thái server, DB, phiên bản app, cấu hình AI (có key hay chưa, không trả raw key) |
-| `GET` | `/settings/ai` | Lấy cấu hình mặc định provider, model, rounding, concurrency (key đã mask `sk-...xxxx`) |
-| `PUT` | `/settings/ai` | Cập nhật cấu hình AI mặc định (hoặc lưu API key vào `.env`/SQLite mã hóa) |
+| `GET` | `/health` | Trả `{ "status": "ok", "db": "ok", "version": "0.1.0", "ai": { "has_gemini_api_key": bool, "has_openai_api_key": bool } }` |
+| `GET` | `/settings/ai` | Trả `{ "provider", "quality", "rounding_step", "concurrency", "gemini_model", "openai_model", "gemini_api_key_masked", "openai_api_key_masked" }` |
+| `PUT` | `/settings/ai` | Body (`extra="forbid"`): `{ "provider"?, "quality"?, "rounding_step"?, "concurrency"?, "gemini_api_key"?, "openai_api_key"? }` — lưu mã hóa Fernet, trả public object giống `GET` |
 | `POST` | `/settings/ai/test` | Gửi prompt ping kiểm tra kết nối `{ "provider": "gemini" \| "openai" \| "auto" }` |
 
 ### 4.2. LMS Connection, Sync & Offline Import

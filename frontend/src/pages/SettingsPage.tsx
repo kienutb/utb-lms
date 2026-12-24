@@ -15,6 +15,7 @@ import { ApiClientError, apiGet, apiPost, apiPut } from '@/api/client';
 import { queryKeys, useLmsStatusQuery } from '@/api/queries';
 import type {
   AIProviderName,
+  AIQuality,
   AISettings,
   AISettingsUpdateRequest,
   LMSAuthMode,
@@ -75,15 +76,12 @@ export default function SettingsPage() {
   const [lmsMessage, setLmsMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   // AI form state
-  const [defaultProvider, setDefaultProvider] = useState<AIProviderName>('auto');
+  const [provider, setProvider] = useState<AIProviderName>('auto');
+  const [quality, setQuality] = useState<AIQuality>('fast');
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [openaiApiKey, setOpenaiApiKey] = useState('');
-  const [geminiModelFast, setGeminiModelFast] = useState('gemini-2.5-flash');
-  const [geminiModelAccurate, setGeminiModelAccurate] = useState('gemini-2.5-pro');
-  const [openaiModelFast, setOpenaiModelFast] = useState('gpt-4o-mini');
-  const [openaiModelAccurate, setOpenaiModelAccurate] = useState('gpt-4o');
   const [roundingStep, setRoundingStep] = useState<RoundingStep>(0.25);
-  const [maxConcurrency, setMaxConcurrency] = useState(3);
+  const [concurrency, setConcurrency] = useState(3);
   const [aiMessage, setAiMessage] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const [testResult, setTestResult] = useState<{
     provider: AIProviderName;
@@ -101,13 +99,10 @@ export default function SettingsPage() {
   useEffect(() => {
     const s = aiSettingsQuery.data;
     if (!s) return;
-    setDefaultProvider(s.default_provider);
-    setGeminiModelFast(s.gemini_model_fast);
-    setGeminiModelAccurate(s.gemini_model_accurate);
-    setOpenaiModelFast(s.openai_model_fast);
-    setOpenaiModelAccurate(s.openai_model_accurate);
-    setRoundingStep(s.default_rounding_step);
-    setMaxConcurrency(s.max_concurrency);
+    setProvider(s.provider);
+    setQuality(s.quality);
+    setRoundingStep(s.rounding_step);
+    setConcurrency(s.concurrency);
   }, [aiSettingsQuery.data]);
 
   const lmsConnectMutation = useMutation({
@@ -189,13 +184,10 @@ export default function SettingsPage() {
     e.preventDefault();
     setAiMessage(null);
     const payload: AISettingsUpdateRequest = {
-      default_provider: defaultProvider,
-      gemini_model_fast: geminiModelFast.trim(),
-      gemini_model_accurate: geminiModelAccurate.trim(),
-      openai_model_fast: openaiModelFast.trim(),
-      openai_model_accurate: openaiModelAccurate.trim(),
-      default_rounding_step: roundingStep,
-      max_concurrency: maxConcurrency,
+      provider,
+      quality,
+      rounding_step: roundingStep,
+      concurrency,
     };
     if (geminiApiKey.trim()) payload.gemini_api_key = geminiApiKey.trim();
     if (openaiApiKey.trim()) payload.openai_api_key = openaiApiKey.trim();
@@ -453,20 +445,35 @@ export default function SettingsPage() {
           )}
 
           <form onSubmit={handleAiSubmit} className="mt-5 space-y-4">
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-1.5">
                 <label htmlFor="ai-provider" className="block text-sm font-medium text-slate-700">
                   Chế độ mặc định
                 </label>
                 <select
                   id="ai-provider"
-                  value={defaultProvider}
-                  onChange={(e) => setDefaultProvider(e.target.value as AIProviderName)}
+                  value={provider}
+                  onChange={(e) => setProvider(e.target.value as AIProviderName)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
                 >
                   <option value="auto">Auto (Gemini → OpenAI)</option>
                   <option value="gemini">Chỉ Gemini</option>
                   <option value="openai">Chỉ OpenAI</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="ai-quality" className="block text-sm font-medium text-slate-700">
+                  Mức chất lượng
+                </label>
+                <select
+                  id="ai-quality"
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value as AIQuality)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
+                >
+                  <option value="fast">Nhanh (Flash / 4o-mini)</option>
+                  <option value="accurate">Chính xác (Pro / 4o)</option>
                 </select>
               </div>
 
@@ -498,9 +505,9 @@ export default function SettingsPage() {
                   type="number"
                   min={1}
                   max={10}
-                  value={maxConcurrency}
+                  value={concurrency}
                   onChange={(e) =>
-                    setMaxConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
+                    setConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
                   }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
                 />
@@ -524,24 +531,12 @@ export default function SettingsPage() {
                 placeholder="Nhập GEMINI_API_KEY mới (để trống nếu giữ nguyên)"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
               />
-              <div className="grid gap-2 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={geminiModelFast}
-                  onChange={(e) => setGeminiModelFast(e.target.value)}
-                  aria-label="Gemini model nhanh"
-                  placeholder="gemini-2.5-flash"
-                  className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs outline-none focus:border-utb-500"
-                />
-                <input
-                  type="text"
-                  value={geminiModelAccurate}
-                  onChange={(e) => setGeminiModelAccurate(e.target.value)}
-                  aria-label="Gemini model chính xác"
-                  placeholder="gemini-2.5-pro"
-                  className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs outline-none focus:border-utb-500"
-                />
-              </div>
+              <p className="text-xs text-slate-500">
+                Model đang chọn:{' '}
+                <code className="font-semibold text-slate-700">
+                  {aiSettings?.gemini_model ?? (quality === 'accurate' ? 'gemini-2.5-pro' : 'gemini-2.5-flash')}
+                </code>
+              </p>
             </div>
 
             <div className="space-y-3 rounded-xl border border-slate-200 p-4">
@@ -561,24 +556,12 @@ export default function SettingsPage() {
                 placeholder="Nhập OPENAI_API_KEY mới (để trống nếu giữ nguyên)"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
               />
-              <div className="grid gap-2 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={openaiModelFast}
-                  onChange={(e) => setOpenaiModelFast(e.target.value)}
-                  aria-label="OpenAI model nhanh"
-                  placeholder="gpt-4o-mini"
-                  className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs outline-none focus:border-utb-500"
-                />
-                <input
-                  type="text"
-                  value={openaiModelAccurate}
-                  onChange={(e) => setOpenaiModelAccurate(e.target.value)}
-                  aria-label="OpenAI model chính xác"
-                  placeholder="gpt-4o"
-                  className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs outline-none focus:border-utb-500"
-                />
-              </div>
+              <p className="text-xs text-slate-500">
+                Model đang chọn:{' '}
+                <code className="font-semibold text-slate-700">
+                  {aiSettings?.openai_model ?? (quality === 'accurate' ? 'gpt-4o' : 'gpt-4o-mini')}
+                </code>
+              </p>
             </div>
 
             {aiMessage && (

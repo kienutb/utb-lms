@@ -32,8 +32,8 @@ export default function DashboardPage() {
   const totalStudents = courses.reduce((sum, c) => sum + (c.student_count ?? 0), 0);
   const totalAssignments = courses.reduce((sum, c) => sum + (c.assignment_count ?? 0), 0);
   const backendOnline = healthQuery.isSuccess;
-  const geminiConfigured = healthQuery.data?.ai.gemini_configured ?? false;
-  const openaiConfigured = healthQuery.data?.ai.openai_configured ?? false;
+  const geminiConfigured = healthQuery.data?.ai.has_gemini_api_key ?? false;
+  const openaiConfigured = healthQuery.data?.ai.has_openai_api_key ?? false;
 
   return (
     <div className="space-y-6">

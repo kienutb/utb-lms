@@ -36,8 +36,8 @@ export function Layout() {
   const lmsQuery = useLmsStatusQuery();
 
   const backendOnline = healthQuery.isSuccess;
-  const geminiReady = healthQuery.data?.ai.gemini_configured ?? false;
-  const openaiReady = healthQuery.data?.ai.openai_configured ?? false;
+  const geminiReady = healthQuery.data?.ai.has_gemini_api_key ?? false;
+  const openaiReady = healthQuery.data?.ai.has_openai_api_key ?? false;
   const lmsConnected = lmsQuery.data?.connected ?? false;
 
   const renderSidebarContent = () => (
