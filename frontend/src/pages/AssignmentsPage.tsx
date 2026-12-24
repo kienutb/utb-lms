@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -42,16 +42,25 @@ function formatDateVi(iso: string | null): string {
 
 export default function AssignmentsPage() {
   const { id: routeCourseId } = useParams();
-  const numericRouteId = routeCourseId ? Number(routeCourseId) : null;
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
-  const [selectedCourseId, setSelectedCourseId] = useState<number | null>(
-    numericRouteId && Number.isFinite(numericRouteId) ? numericRouteId : null,
-  );
+  const isCourseRoute = routeCourseId !== undefined;
+  const isValidRouteId =
+    isCourseRoute && /^\d+$/.test(routeCourseId) && Number.isSafeInteger(Number(routeCourseId)) && Number(routeCourseId) > 0;
+  const parsedRouteCourseId = isValidRouteId ? Number(routeCourseId) : null;
+
+  // Used only on `/assignments` (when URL does not pin a course ID).
+  const [manualCourseId, setManualCourseId] = useState<number | null>(null);
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<number | null>(null);
+  const [isRubricDirty, setIsRubricDirty] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | AssignmentCategory>('all');
   const [createOpen, setCreateOpen] = useState(false);
   const [cloneTarget, setCloneTarget] = useState<Assignment | null>(null);
+
+  const prevCourseIdRef = useRef<number | null>(null);
+  const pendingCreatedIdRef = useRef<number | null>(null);
 
   const lmsStatusQuery = useLmsStatusQuery();
   const sessionEnabled = Boolean(lmsStatusQuery.data?.session_enabled);
@@ -63,28 +72,42 @@ export default function AssignmentsPage() {
 
   const courses = coursesQuery.data ?? [];
 
-  useEffect(() => {
-    if (numericRouteId && Number.isFinite(numericRouteId)) {
-      setSelectedCourseId(numericRouteId);
-      setSelectedAssignmentId(null);
-      return;
+  // H03: derive activeCourseId directly from URL on `/courses/:id/assignments`
+  // so selecting another course navigates the URL cleanly and Back/Forward works.
+  const activeCourseId = useMemo<number | null>(() => {
+    if (isCourseRoute) {
+      return parsedRouteCourseId;
     }
-    if (courses.length > 0 && (selectedCourseId === null || !courses.some((c) => c.id === selectedCourseId))) {
-      const firstLms = courses.find((c) => c.source === 'lms');
-      setSelectedCourseId((firstLms ?? courses[0]).id);
-      setSelectedAssignmentId(null);
+    if (manualCourseId !== null && courses.some((c) => c.id === manualCourseId)) {
+      return manualCourseId;
     }
-  }, [numericRouteId, courses, selectedCourseId]);
+    if (courses.length === 0) return null;
+    const firstLms = courses.find((c) => c.source === 'lms');
+    return (firstLms ?? courses[0]).id;
+  }, [isCourseRoute, parsedRouteCourseId, manualCourseId, courses]);
 
   const selectedCourse = useMemo(
-    () => courses.find((c) => c.id === selectedCourseId) ?? null,
-    [courses, selectedCourseId],
+    () => (activeCourseId !== null ? courses.find((c) => c.id === activeCourseId) ?? null : null),
+    [courses, activeCourseId],
   );
 
+  const routeCourseMissing =
+    isCourseRoute && isValidRouteId && coursesQuery.isSuccess && !selectedCourse;
+
+  // Only reset selected assignment when the active course actually changes (never on courses refetch).
+  useEffect(() => {
+    if (prevCourseIdRef.current !== activeCourseId) {
+      prevCourseIdRef.current = activeCourseId;
+      pendingCreatedIdRef.current = null;
+      setSelectedAssignmentId(null);
+      setIsRubricDirty(false);
+    }
+  }, [activeCourseId]);
+
   const assignmentsQuery = useQuery({
-    queryKey: queryKeys.courseAssignments(selectedCourseId ?? 0),
-    queryFn: () => apiGet<Assignment[]>(`/courses/${selectedCourseId}/assignments`),
-    enabled: Boolean(selectedCourseId),
+    queryKey: queryKeys.courseAssignments(activeCourseId ?? 0),
+    queryFn: () => apiGet<Assignment[]>(`/courses/${activeCourseId}/assignments`),
+    enabled: Boolean(activeCourseId && (!coursesQuery.isSuccess || selectedCourse)),
   });
 
   const assignments = assignmentsQuery.data ?? [];
@@ -99,8 +122,25 @@ export default function AssignmentsPage() {
   }, [assignments, searchQuery, categoryFilter]);
 
   useEffect(() => {
+    const pendingId = pendingCreatedIdRef.current;
+    if (pendingId !== null) {
+      if (assignments.some((a) => a.id === pendingId)) {
+        pendingCreatedIdRef.current = null;
+        if (selectedAssignmentId !== pendingId) {
+          setSelectedAssignmentId(pendingId);
+        }
+        return;
+      }
+      if (assignmentsQuery.isFetching) {
+        return;
+      }
+      pendingCreatedIdRef.current = null;
+    }
+
     if (assignments.length === 0) {
-      setSelectedAssignmentId(null);
+      if (selectedAssignmentId !== null) {
+        setSelectedAssignmentId(null);
+      }
       return;
     }
     if (
@@ -109,21 +149,85 @@ export default function AssignmentsPage() {
     ) {
       setSelectedAssignmentId(assignments[0].id);
     }
-  }, [assignments, selectedAssignmentId]);
+  }, [assignments, selectedAssignmentId, assignmentsQuery.isFetching]);
 
   const selectedAssignment = useMemo(
     () => assignments.find((a) => a.id === selectedAssignmentId) ?? null,
     [assignments, selectedAssignmentId],
   );
 
+  const confirmLeaveDirtyRubric = useCallback(
+    (actionLabel: string): boolean => {
+      if (!isRubricDirty) return true;
+      return window.confirm(
+        `Rubric hiện tại có thay đổi chưa lưu. Bạn có chắc muốn ${actionLabel} và bỏ các thay đổi chưa lưu?`,
+      );
+    },
+    [isRubricDirty],
+  );
+
+  const handleSelectCourse = (nextId: number) => {
+    if (!Number.isFinite(nextId) || nextId === activeCourseId) return;
+    if (!confirmLeaveDirtyRubric('chuyển sang học phần khác')) return;
+    pendingCreatedIdRef.current = null;
+    setSelectedAssignmentId(null);
+    setIsRubricDirty(false);
+    if (isCourseRoute) {
+      navigate(`/courses/${nextId}/assignments`);
+    } else {
+      setManualCourseId(nextId);
+    }
+  };
+
+  const handleSelectAssignment = (assignId: number) => {
+    if (assignId === selectedAssignmentId) return;
+    if (!confirmLeaveDirtyRubric('chuyển sang bài tập khác')) return;
+    setIsRubricDirty(false);
+    setSelectedAssignmentId(assignId);
+  };
+
+  const handleAssignmentCreated = (created: Assignment) => {
+    // L01: Ignore stale responses belonging to a different course.
+    if (created.course_id !== activeCourseId) return;
+
+    // Ensure created assignment is present in cache without duplicates.
+    queryClient.setQueryData<Assignment[]>(
+      queryKeys.courseAssignments(created.course_id),
+      (prev) => {
+        if (!prev) return [created];
+        const exists = prev.some((item) => item.id === created.id);
+        return exists
+          ? prev.map((item) => (item.id === created.id ? created : item))
+          : [...prev, created];
+      },
+    );
+
+    // Clear filters if they would hide the newly created assignment.
+    if (categoryFilter !== 'all' && created.category !== categoryFilter) {
+      setCategoryFilter('all');
+    }
+    const q = searchQuery.trim().toLowerCase();
+    if (q && !created.title.toLowerCase().includes(q)) {
+      setSearchQuery('');
+    }
+
+    pendingCreatedIdRef.current = created.id;
+    setIsRubricDirty(false);
+    setSelectedAssignmentId(created.id);
+  };
+
+  const handleDirtyChange = useCallback((dirty: boolean) => {
+    setIsRubricDirty(dirty);
+  }, []);
+
   return (
     <div className="space-y-6">
       {/* Page header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          {routeCourseId && (
+          {isCourseRoute && isValidRouteId && (
             <Link
-              to={`/courses/${routeCourseId}`}
+              to={`/courses/${parsedRouteCourseId}`}
               className="inline-flex items-center gap-1 text-xs font-medium text-utb-700 hover:underline"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
@@ -140,7 +244,7 @@ export default function AssignmentsPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={!selectedCourseId || assignmentsQuery.isFetching}
+            disabled={!selectedCourse || assignmentsQuery.isFetching}
             onClick={() => void assignmentsQuery.refetch()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -183,13 +287,20 @@ export default function AssignmentsPage() {
           ) : (
             <select
               id="course-picker"
-              value={selectedCourseId ?? ''}
-              onChange={(e) => {
-                setSelectedCourseId(Number(e.target.value));
-                setSelectedAssignmentId(null);
-              }}
+              value={activeCourseId ?? ''}
+              onChange={(e) => handleSelectCourse(Number(e.target.value))}
               className="min-w-[260px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900 outline-none focus:border-utb-500 focus:ring-2 focus:ring-utb-100"
             >
+              {!isValidRouteId && isCourseRoute && (
+                <option value="" disabled>
+                  -- Chọn học phần hợp lệ --
+                </option>
+              )}
+              {routeCourseMissing && (
+                <option value={parsedRouteCourseId ?? ''} disabled>
+                  Không tìm thấy học phần #{parsedRouteCourseId}
+                </option>
+              )}
               {courses.map((course) => (
                 <option key={course.id} value={course.id}>
                   {course.shortname} — {course.fullname}
@@ -224,6 +335,57 @@ export default function AssignmentsPage() {
           </span>
         </div>
       </div>
+
+      {isCourseRoute && !isValidRouteId && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              Mã học phần trên đường dẫn (<code>{routeCourseId}</code>) không hợp lệ.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/assignments"
+              className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-utb-700 ring-1 ring-slate-200 hover:bg-slate-50"
+            >
+              Về trang bài tập
+            </Link>
+            <Link
+              to="/courses"
+              className="rounded-lg bg-utb-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-utb-700"
+            >
+              Danh sách học phần
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {routeCourseMissing && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-800">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              Không tìm thấy học phần <strong>#{parsedRouteCourseId}</strong> trong danh sách đã
+              đồng bộ.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/assignments"
+              className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-utb-700 ring-1 ring-amber-200 hover:bg-amber-100"
+            >
+              Chọn học phần khác
+            </Link>
+            <Link
+              to="/courses"
+              className="rounded-lg bg-utb-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-utb-700"
+            >
+              Danh sách học phần
+            </Link>
+          </div>
+        </div>
+      )}
 
       {coursesQuery.isError && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
@@ -307,6 +469,7 @@ export default function AssignmentsPage() {
                   return (
                     <article
                       key={assign.id}
+                      data-assignment-id={assign.id}
                       className={[
                         'rounded-2xl border bg-white p-4 shadow-sm transition',
                         active
@@ -316,7 +479,7 @@ export default function AssignmentsPage() {
                     >
                       <button
                         type="button"
-                        onClick={() => setSelectedAssignmentId(assign.id)}
+                        onClick={() => handleSelectAssignment(assign.id)}
                         className="w-full text-left"
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -370,7 +533,7 @@ export default function AssignmentsPage() {
                       <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
                         <button
                           type="button"
-                          onClick={() => setSelectedAssignmentId(assign.id)}
+                          onClick={() => handleSelectAssignment(assign.id)}
                           className={[
                             'rounded-lg px-2.5 py-1.5 text-xs font-semibold',
                             active
@@ -410,6 +573,7 @@ export default function AssignmentsPage() {
                 key={selectedAssignment.id}
                 assignment={selectedAssignment}
                 courseId={selectedCourse.id}
+                onDirtyChange={handleDirtyChange}
               />
             ) : (
               <div className="flex min-h-[320px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
@@ -432,9 +596,7 @@ export default function AssignmentsPage() {
         course={selectedCourse}
         sessionEnabled={sessionEnabled}
         onClose={() => setCreateOpen(false)}
-        onCreated={(created) => {
-          setSelectedAssignmentId(created.id);
-        }}
+        onCreated={handleAssignmentCreated}
       />
 
       <CloneAssignmentModal

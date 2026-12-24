@@ -83,6 +83,7 @@ export function AssignmentFormModal({
   };
 
   const createMutation = useMutation({
+    retry: false,
     mutationFn: (payload: CreateAssignmentPayload) => {
       if (!course) {
         throw new Error('Chưa chọn học phần đích.');
@@ -90,9 +91,20 @@ export function AssignmentFormModal({
       return apiPost<Assignment>(`/courses/${course.id}/assignments`, payload);
     },
     onSuccess: (created) => {
-      if (course) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.courseAssignments(course.id) });
-      }
+      // L01: upsert created assignment into cache immediately before selecting it.
+      queryClient.setQueryData<Assignment[]>(
+        queryKeys.courseAssignments(created.course_id),
+        (prev) => {
+          if (!prev) return [created];
+          const exists = prev.some((item) => item.id === created.id);
+          return exists
+            ? prev.map((item) => (item.id === created.id ? created : item))
+            : [...prev, created];
+        },
+      );
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.courseAssignments(created.course_id),
+      });
       void queryClient.invalidateQueries({ queryKey: queryKeys.courses });
       onCreated?.(created);
       resetForm();
