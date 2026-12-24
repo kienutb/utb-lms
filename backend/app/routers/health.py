@@ -5,6 +5,7 @@ from typing import Annotated
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -25,9 +26,9 @@ def _read():
             return AISettings.model_validate_json(
                 security.decrypt(path.read_text(encoding="ascii"))
             )
-        except InvalidToken:
+        except (InvalidToken, UnicodeError, ValidationError, json.JSONDecodeError):
             logging.getLogger(__name__).warning(
-                "AI settings cannot be decrypted; using defaults"
+                "AI settings could not be read; using defaults"
             )
     return AISettings(
         provider=settings.ai_default_provider,

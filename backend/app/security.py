@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -13,19 +14,24 @@ from .config import settings
 _key_lock = Lock()
 
 
+@cache
+def _windows_user_sid():
+    identity = subprocess.check_output(
+        ["whoami.exe", "/user", "/fo", "csv", "/nh"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    sid = re.search(rb"S-1-[0-9-]+", identity)
+    if not sid:
+        raise OSError("User SID unavailable")
+    return sid[0].decode("ascii")
+
+
 def _restrict(path):
     if os.name != "nt":
         path.chmod(0o600)
         return
     try:
-        identity = subprocess.check_output(
-            ["whoami.exe", "/user", "/fo", "csv", "/nh"],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        sid = re.search(rb"S-1-[0-9-]+", identity)
-        if not sid:
-            raise OSError("User SID unavailable")
-        account = "*" + sid[0].decode("ascii")
+        account = "*" + _windows_user_sid()
         subprocess.run(
             ["icacls.exe", str(path), "/inheritance:r", "/grant:r", account + ":F"],
             check=True,

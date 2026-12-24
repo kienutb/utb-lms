@@ -231,7 +231,7 @@ async def test_auth_errors():
             await client.login()
 
 
-async def test_warnings():
+async def test_warnings(caplog):
     payload = {
         "assignments": [],
         "warnings": [{"warningcode": "3", "message": "No submissions"}],
@@ -239,6 +239,10 @@ async def test_warnings():
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
     async with MoodleRestClient(BASE, "dummy", transport=transport) as client:
         assert await client.get_submissions(1) == payload
+        assert (
+            "mod_assign_get_submissions" in caplog.text
+            and "No submissions" not in caplog.text
+        )
         with pytest.raises(MoodleError):
             await client.save_grade(1, 1, 2)
 
@@ -302,7 +306,8 @@ async def test_ajax_courses():
         assert await web.get_courses() == [
             {"id": 3, "fullname": "Test", "shortname": "T"}
         ]
-        assert await web.get_submissions(1) == []
+        with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
+            await web.get_submissions(1)
 
 
 async def test_auth_priority():
@@ -340,7 +345,7 @@ def test_invalid_sesskey():
         assert parse_sesskey('{"sesskey":' + value + "}") is None
 
 
-@pytest.mark.parametrize("grade", [-1, float("nan"), float("inf")])
+@pytest.mark.parametrize("grade", [True, False, -1, float("nan"), float("inf")])
 async def test_bad_grade(grade):
     async with MoodleRestClient(
         BASE,
@@ -363,3 +368,50 @@ async def test_grading_page_errors(html):
     async with MoodleSessionClient(BASE, "mock", transport=transport) as web:
         with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
             await web.get_submissions(1)
+
+
+@pytest.mark.parametrize(
+    "html,code",
+    [
+        ('<body class="notloggedin">', "LMS_AUTH_FAILED"),
+        ('<div class="errorbox">', "LMS_REQUEST_FAILED"),
+        ('<div id="page-error">', "LMS_REQUEST_FAILED"),
+        ('<div class="alert-danger">', "LMS_REQUEST_FAILED"),
+    ],
+)
+async def test_html_download_errors(html, code):
+    def handle(req):
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        if req.url.path.endswith("attachment"):
+            headers["Content-Disposition"] = "attachment"
+        return httpx.Response(200, text=html, headers=headers)
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        with pytest.raises(MoodleError, match=code):
+            await web.download_file("/pluginfile.php/1/error")
+        assert await web.download_file("/pluginfile.php/1/attachment") == html.encode()
+
+
+async def test_grading_empty_and_partial():
+    empty = '<div class="gradingtable"><div class="emptytable">No records</div></div>'
+
+    def handle(req):
+        if req.url.params.get("id") == "2":
+            return httpx.Response(
+                200,
+                text='<table class="generaltable"><tr data-userid="9"></tr></table><div class="pagination"><a rel="next" href="?page=2">next</a></div>',
+            )
+        return httpx.Response(200, text=empty)
+
+    async with MoodleSessionClient(BASE, transport=httpx.MockTransport(handle)) as web:
+        assert await web.get_submissions(1) == []
+        with pytest.raises(MoodleError, match="LMS_REQUEST_FAILED"):
+            await web.get_submissions(2)
+
+
+async def test_runtime_base_url(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "lms_base_url", BASE)
+    async with MoodleSessionClient() as web, MoodleRestClient(None) as rest:
+        assert web.base == rest.base == httpx.URL(BASE + "/")

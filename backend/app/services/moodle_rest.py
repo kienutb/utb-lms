@@ -1,12 +1,13 @@
 """Async Moodle transport. Grade approval and dry-run belong to the sync service."""
 
+import logging
 import math
 
 import httpx
 
 from ..config import settings
 
-DEFAULT_URL = settings.lms_base_url
+logger = logging.getLogger(__name__)
 AUTH_ERROR_CODES = {
     "invalidtoken",
     "invalidlogin",
@@ -50,7 +51,9 @@ def check_error(payload):
 
 
 class MoodleClient:
-    def __init__(self, base_url=DEFAULT_URL, *, transport=None):
+    def __init__(self, base_url=None, *, transport=None):
+        if base_url is None:
+            base_url = settings.lms_base_url
         self.base = httpx.URL(base_url.rstrip("/") + "/")
         if (
             self.base.scheme != "https"
@@ -101,7 +104,7 @@ def _ids(name, values):
 
 
 def _grade(userid, grade, feedback=None, attemptnumber=-1, workflowstate=""):
-    if not math.isfinite(grade) or grade < 0:
+    if isinstance(grade, bool) or not math.isfinite(grade) or grade < 0:
         raise ValueError("Grade must be finite and non-negative")
     fields = {
         "userid": userid,
@@ -117,7 +120,7 @@ def _grade(userid, grade, feedback=None, attemptnumber=-1, workflowstate=""):
 
 
 class MoodleRestClient(MoodleClient):
-    def __init__(self, base_url=DEFAULT_URL, token=None, *, transport=None):
+    def __init__(self, base_url=None, token=None, *, transport=None):
         super().__init__(base_url, transport=transport)
         self._token = token
 
@@ -141,6 +144,13 @@ class MoodleRestClient(MoodleClient):
         except ValueError:
             raise MoodleError() from None
         check_error(result)
+        if (
+            isinstance(result, dict)
+            and result.get("warnings")
+            and not function.startswith("mod_assign_save_")
+        ):
+            # Moodle warning messages can include names and URLs.
+            logger.warning("Moodle read returned warnings for %s", function)
         if function.startswith("mod_assign_save_"):
             if result not in (None, {}, [], {"warnings": []}):
                 raise MoodleError()

@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
-from .moodle_rest import DEFAULT_URL, MoodleClient, MoodleError, check_error
+from .moodle_rest import MoodleClient, MoodleError, check_error
 
 
 def parse_sesskey(html):
@@ -59,7 +59,7 @@ def _fields(form):
 
 
 class MoodleSessionClient(MoodleClient):
-    def __init__(self, base_url=DEFAULT_URL, cookie=None, *, transport=None):
+    def __init__(self, base_url=None, cookie=None, *, transport=None):
         super().__init__(base_url, transport=transport)
         self.sesskey = None
         if cookie:
@@ -114,11 +114,15 @@ class MoodleSessionClient(MoodleClient):
             raise MoodleError()
         response = await self._follow(target)
         if "content-disposition" not in response.headers:
-            kind = response.headers.get("content-type", "")
-            if "text/html" in kind and BeautifulSoup(
-                response.text, "html.parser"
-            ).select_one('input[name="password"],#page-login-index'):
-                raise MoodleError("LMS_AUTH_FAILED")
+            kind = response.headers.get("content-type", "").lower()
+            if "text/html" in kind:
+                page = BeautifulSoup(response.text, "html.parser")
+                if page.select_one(
+                    'input[name="password"],#page-login-index,body.notloggedin'
+                ):
+                    raise MoodleError("LMS_AUTH_FAILED")
+                if page.select_one(".errorbox,#page-error,.alert-danger"):
+                    raise MoodleError()
             if "application/json" in kind:
                 try:
                     check_error(response.json())
@@ -289,7 +293,13 @@ class MoodleSessionClient(MoodleClient):
             if any(el.get_text(strip=True) for el in page.select(".alert-danger")):
                 raise MoodleError()
             if not table:
-                return rows
+                # A missing later page must never turn into a successful partial sync.
+                empty = page.select_one(
+                    ".gradingtable .emptytable, .gradingtable .noentries, #page-mod-assign-grading .emptytable, [data-region='grading-table'] [data-region='empty-state']"
+                )
+                if not seen and empty:
+                    return []
+                raise MoodleError()
             if url in seen:
                 raise MoodleError()
             seen.add(url)

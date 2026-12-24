@@ -164,3 +164,48 @@ def test_exclusive_write(client):
     security.private_write(path, b"first", exclusive=True)
     security.private_write(path, b"second", exclusive=True)
     assert path.read_bytes() == b"first"
+
+
+@pytest.mark.parametrize("value,expected", [("0", 0), ("0.25", 0.25), ("0.5", 0.5)])
+def test_rounding_env(monkeypatch, value, expected):
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    monkeypatch.setenv("AI_DEFAULT_ROUNDING_STEP", value)
+    assert Settings(_env_file=None).ai_default_rounding_step == expected
+    monkeypatch.setenv("AI_DEFAULT_ROUNDING_STEP", "0.1")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+@pytest.mark.parametrize("content", [None, "not-json", '{"concurrency":42}'])
+def test_unreadable_settings(client, content, caplog):
+    path = settings.data_dir / "ai.enc"
+    raw = b"\xff" if content is None else security.encrypt(content).encode("ascii")
+    path.write_bytes(raw)
+    url = "/api/v1/settings/ai"
+    assert client.get("/api/v1/health").status_code == 200
+    assert client.get(url).json()["data"]["provider"] == settings.ai_default_provider
+    assert path.read_bytes() == raw
+    assert client.put(url, json={"concurrency": 6}).status_code == 200
+    assert client.get(url).json()["data"]["concurrency"] == 6
+    assert "not-json" not in caplog.text
+
+
+def test_cached_sid(monkeypatch):
+    calls = []
+
+    def whoami(*args, **kwargs):
+        calls.append(args)
+        return b'"mock","S-1-5-21-42"'
+
+    monkeypatch.setattr(security.subprocess, "check_output", whoami)
+    monkeypatch.setattr(security.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    security._windows_user_sid.cache_clear()
+    try:
+        for _ in range(2):
+            assert security._windows_user_sid() == "S-1-5-21-42"
+        assert len(calls) == 1
+    finally:
+        security._windows_user_sid.cache_clear()
