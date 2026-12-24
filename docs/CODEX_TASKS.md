@@ -19,7 +19,7 @@ Trạng thái hợp lệ: `TODO` | `IN_PROGRESS` | `DONE` | `BLOCKED`
 ## Sprint 1 — Foundation & Core Connectors
 
 ### `T01` — Backend FastAPI + SQLite + `uv` Project Scaffold
-* **Status:** `TODO`
+* **Status:** `DONE` (`codex-m1`, merged into `main`)
 * **Suggested Owner:** Codex
 * **Depends On:** None
 * **Owned Paths:**
