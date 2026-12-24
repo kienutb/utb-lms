@@ -1,7 +1,7 @@
 # Kế hoạch phối hợp Đa máy & Đa Agent (2 Máy · 2 Antigravity · 2 Codex)
 
-> Phiên bản: `1.0` | Ngày lập: `2026-12-24` | Repository: `https://github.com/kienutb/utb-lms.git`  
-> Mục tiêu: Cho phép **4 agent chạy song song cùng lúc** (2 Antigravity + 2 OpenAI Codex trên 2 máy tính khác nhau) phát triển **UTB-LMS Assistant** nhanh, không giẫm chân file, không xung đột Git, không lộ dữ liệu sinh viên.
+> Phiên bản: `1.1` | Ngày cập nhật: `2026-12-24` | Repository: `https://github.com/kienutb/utb-lms.git`  
+> Mô hình vận hành: **1 máy online 24/24 (`m1` — Backbone & Integrator)** + **1 máy thỉnh thoảng bật (`m2` — Burst Worker)**, mỗi máy chạy 1 Antigravity + 1 Codex (tối đa 4 agent song song).
 
 ---
 
@@ -11,13 +11,13 @@
 flowchart TB
     GH["GitHub Origin: kienutb/utb-lms.git (main + feat/* PRs)"]
 
-    subgraph M1["Máy 1 (Chính - Có dữ liệu học phần gốc & key thật)"]
-        R1["Repo chính: d:/coding/utb-lms (branch: main, Integrator/Test thật)"]
+    subgraph M1["Máy 1 (Online 24/24 - Dữ liệu học phần gốc, key thật & Integrator)"]
+        R1["Repo chính: d:/coding/utb-lms (branch: main, Merge/Test thật)"]
         AG1["Worktree: d:/coding/utb-lms-ag1 (ag-m1: Frontend Shell & Integrator)"]
         CX1["Worktree: d:/coding/utb-lms-codex1 (codex-m1: Backend Core & LMS)"]
     end
 
-    subgraph M2["Máy 2 (Phụ - CHỈ mock data, KHÔNG chứa PII sinh viên)"]
+    subgraph M2["Máy 2 (Thỉnh thoảng bật - Burst Worker, CHỈ mock data)"]
         R2["Repo chính: D:/coding/utb-lms (branch: main)"]
         AG2["Worktree: D:/coding/utb-lms-ag2 (ag-m2: Grading/Photo/Mobile UI)"]
         CX2["Worktree: D:/coding/utb-lms-codex2 (codex-m2: AI/Media/Export Backend)"]
@@ -49,8 +49,18 @@ flowchart TB
 | **`ag-m2`** | Máy 2 | Antigravity | `feat/ag2/` | **Frontend Grading, Photo Essay & Mobile QR** | `frontend/src/pages/GradingWorkbenchPage.tsx`, `PhotoEssaysPage.tsx`, `MobileUploadPage.tsx`, `components/SubmissionViewer.tsx`, `AICriteriaPanel.tsx`, `QrUploadModal.tsx`, `StudentMatchTable.tsx`, `backend/app/routers/mobile_upload.py` |
 
 > **Phân tách dữ liệu & bảo mật giữa 2 máy:**
-> * **Máy 1 (`m1`)** là máy **DUY NHẤT** chứa thư mục dữ liệu thật (`NLHDH-2252/`, `Vixuly-252/`, `XLTHS-2522/`, `*.zip`, `*.xlsx`, `moodle_grader.py`), `.env` thật (Gemini/OpenAI key) và cookie/token `lms.utb.edu.vn`.
-> * **Máy 2 (`m2`)** chỉ clone từ GitHub, **KHÔNG copy dữ liệu sinh viên thật**, chỉ dùng mock data giả lập (`2023a0001`, `"Nguyễn Văn A"`) để code và chạy test.
+> * **Máy 1 (`m1`, Online 24/24)** là máy **DUY NHẤT** chứa thư mục dữ liệu thật (`NLHDH-2252/`, `Vixuly-252/`, `XLTHS-2522/`, `*.zip`, `*.xlsx`, `moodle_grader.py`), `.env` thật (Gemini/OpenAI key) và cookie/token `lms.utb.edu.vn`.
+> * **Máy 2 (`m2`, Thỉnh thoảng bật)** chỉ clone từ GitHub, **KHÔNG copy dữ liệu sinh viên thật**, chỉ dùng mock data giả lập (`2023a0001`, `"Nguyễn Văn A"`) để code và chạy test.
+
+### 2.1. Chế độ vận hành bất đối xứng (1 máy 24/24 + 1 máy thỉnh thoảng bật)
+
+| Quy tắc | Máy 1 (`m1` — Online 24/24) | Máy 2 (`m2` — Thỉnh thoảng bật) |
+| :--- | :--- | :--- |
+| **Vai trò tiến độ** | Giữ **đường găng (critical path)** và merge PR liên tục; **không bao giờ chờ `m2`** để đóng Wave. | **Tăng tốc theo đợt (burst worker)**: ưu tiên nhận các task độc lập/nhánh lá (`T19`, `T03`, `T10`, `T17`, `T14`, `T15`, `T13`, `T20`). |
+| **Khi `m2` tắt máy** | `ag-m1` & `codex-m1` vẫn tự lấy tiếp mọi task đã đủ `Depends On` chưa có nhánh claim. | **Trước khi tắt máy**, bắt buộc: (1) đẩy commit WIP & mở Draft PR nếu làm dở, hoặc (2) xóa nhánh claim nếu hủy task (`git push origin --delete feat/<agent>/tXX-...`). |
+| **Khi `m2` bật lại** | — | Chạy `git fetch origin; git ls-remote --heads origin` trước tiên để đồng bộ `origin/main` và chỉ nhận task còn trống (không dựa vào trí nhớ phiên trước). |
+| **Nhả khóa claim quá hạn (Stale Claim)** | Nếu nhánh claim của `m2` **không có commit mới quá 24 giờ** (hoặc người dùng xác nhận `m2` đang nghỉ), `ag-m1` được phép thu hồi và giao lại cho `m1` làm tiếp (checkout từ nhánh WIP nếu có code dở). | Tránh giữ khóa các task chặn đường găng (`T01`, `T02`, `T04`, `T06`, `T08`, `T16`). |
+| **Giữ PR gọn nhẹ** | Review & merge ngay khi PR từ `m2` pass CI/verification, không gom chờ cuối tuần. | Ưu tiên chia commit nhỏ, hoàn thành trọn 1 task `TXX` trong 1 phiên bật máy. |
 
 ---
 
@@ -87,7 +97,9 @@ Mọi task `T01`–`T20` trong [CODEX_TASKS.md](./CODEX_TASKS.md) được xếp
 | **Wave 4** *(Photo API, Mobile QR & LMS Sync)* | **`T16`** Safe Batch Grade Push & Audit Log (`routers/sync.py`) | **`T12`** Photo Essay Batch API & OCR Student Auto-Matcher | **`T18`** UI Gradebook, Sync Preview Modal & Excel Export | **`T13`** Mobile LAN QR Upload API (`routers/mobile_upload.py`) & `MobileUploadPage.tsx` | Merge cả 4 PR, đóng toàn bộ feature `T01`–`T19` |
 | **Wave 5** *(Tích hợp & Kiểm thử thật)* | Smoke test kết nối thật `lms.utb.edu.vn` + đẩy thử `dry_run` trên Máy 1 | **`T20`** End-to-End Integration Tests (`test_e2e_flow.py` — mock LMS/AI) | Review tổng, merge `T20`, test QR điện thoại Wi-Fi & Excel UTB, cập nhật `CODEX_TASKS.md`, tag `v0.1.0` | Hỗ trợ fix bug UI phát sinh từ smoke test / kiểm tra responsive mobile | Toàn bộ `pytest` + `npm.cmd run build` xanh, tag `v0.1.0` |
 
-> **Lưu ý về Wave 1–4:** Nếu một máy chạy nhanh hơn máy kia và xong trước trong Wave, agent đó **không tự nhảy sang task chưa đủ `Depends On`** mà chỉ chuyển sang hỗ trợ viết unit test bổ sung trong phạm vi `Owned Paths` của task mình hoặc chờ `ag-m1` merge xong Wave.
+> **Lưu ý khi Máy 2 (`m2`) không online:** Bảng Wave trên là **phân công tối đa** khi cả 2 máy cùng bật. Nếu `m2` tắt, `m1` (`codex-m1` và `ag-m1`) **không cần chờ** — cứ đóng Wave theo các PR đã xong trên `m1`, rồi nhận dần các task còn lại (`T03`, `T10`, `T17`, `T19`...) hoặc để dành lại cho lần `m2` bật máy kế tiếp.
+>
+> **Lưu ý về thứ tự phụ thuộc:** Không agent nào tự nhảy sang task chưa đủ `Depends On` (trừ UI Frontend làm contract-first theo `API_CONTRACT.md`).
 
 ---
 

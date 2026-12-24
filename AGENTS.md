@@ -55,7 +55,7 @@ Xây dựng ứng dụng **Web App chạy cục bộ (local-first)** gồm Backe
 ## 5. Co-Development Workflow (Multi-Machine: 2 AG + 2 Codex)
 
 1. Đọc `docs/PLAN.md`, `docs/API_CONTRACT.md`, `docs/CODEX_TASKS.md`, và `docs/MULTI_AGENT_PLAN.md` trước khi viết code.
-2. **Cách ly worktree bắt buộc**: mỗi agent (`ag-m1`, `codex-m1`, `ag-m2`, `codex-m2`) chạy trên một `git worktree` riêng biệt — không chạy AG và Codex cùng trỏ vào 1 thư mục làm việc. Máy phụ (`m2`) **KHÔNG** chứa dữ liệu sinh viên thật hoặc `.env` thật.
+2. **Cách ly worktree bắt buộc**: mỗi agent (`ag-m1`, `codex-m1`, `ag-m2`, `codex-m2`) chạy trên một `git worktree` riêng biệt — không chạy AG và Codex cùng trỏ vào 1 thư mục làm việc. Máy 1 (`m1`) chạy 24/24 giữ đường găng & dữ liệu gốc; Máy 2 (`m2`) thỉnh thoảng bật (chỉ nhận task độc lập/nhánh lá, **KHÔNG** chứa dữ liệu sinh viên thật hoặc `.env` thật, trước khi tắt phải push WIP hoặc nhả claim).
 3. **Nhận việc (Claim) bằng Git branch**: kiểm tra `git ls-remote --heads origin "*tXX*"`, tách nhánh `feat/<agent_id>/tXX-<slug>` từ `origin/main` mới nhất và đẩy ngay empty claim commit (`claim(TXX): <agent_id> start`). **KHÔNG sửa `docs/CODEX_TASKS.md` trong feature PR** (chỉ Integrator `ag-m1` cập nhật khi đóng Wave) để tránh merge conflict.
 4. **Chỉ chỉnh sửa các file/thư mục nằm trong mục `Owned Paths` của task đó**. Không tự ý sửa `backend/app/main.py` (dùng auto-discovery router), `frontend/src/App.tsx` (dùng route stubs dựng sẵn), hoặc lockfile nếu chưa báo Integrator. Nếu cần sửa `docs/API_CONTRACT.md`, mở PR riêng `[CONTRACT]` trước.
 5. Không tạo file tạm ngoài repo; dữ liệu runtime (SQLite, cache bài nộp, ảnh upload) lưu trong `backend/data/` hoặc `data/` (đã có trong `.gitignore`).
