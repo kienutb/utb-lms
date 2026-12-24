@@ -1,3 +1,9 @@
+import logging
+import os
+import re
+import subprocess
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from cryptography.fernet import Fernet
@@ -7,6 +13,48 @@ from .config import settings
 _key_lock = Lock()
 
 
+def _restrict(path):
+    if os.name != "nt":
+        path.chmod(0o600)
+        return
+    try:
+        identity = subprocess.check_output(
+            ["whoami.exe", "/user", "/fo", "csv", "/nh"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        sid = re.search(rb"S-1-[0-9-]+", identity)
+        if not sid:
+            raise OSError("User SID unavailable")
+        account = "*" + sid[0].decode("ascii")
+        subprocess.run(
+            ["icacls.exe", str(path), "/inheritance:r", "/grant:r", account + ":F"],
+            check=True,
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        logging.getLogger(__name__).warning("Could not restrict local settings ACL")
+
+
+def private_write(path: Path, content: bytes, *, exclusive=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        _restrict(temp)
+        temp.write_bytes(content)
+        if exclusive:
+            # Publish only a complete key, without replacing another process's key.
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                pass
+        else:
+            temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _cipher():
     if settings.app_secret_key:
         return Fernet(settings.app_secret_key.get_secret_value())
@@ -14,8 +62,7 @@ def _cipher():
     with _key_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            with path.open("xb") as handle:
-                handle.write(Fernet.generate_key())
+            private_write(path, Fernet.generate_key(), exclusive=True)
         return Fernet(path.read_bytes().strip())
 
 

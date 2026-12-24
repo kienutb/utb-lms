@@ -1,17 +1,52 @@
 """Async Moodle transport. Grade approval and dry-run belong to the sync service."""
 
+import math
+
 import httpx
 
-DEFAULT_URL = "https://lms.utb.edu.vn"
+from ..config import settings
+
+DEFAULT_URL = settings.lms_base_url
+AUTH_ERROR_CODES = {
+    "invalidtoken",
+    "invalidlogin",
+    "requireloginerror",
+    "invalidsession",
+    "sessionerror",
+    "accessexception",
+}
+SAFE_CODES = AUTH_ERROR_CODES | {
+    "webservicedisabled",
+    "invalidparameter",
+    "nopermissions",
+    "invalidrecord",
+    "invalidcourseid",
+}
 
 
 class MoodleError(Exception):
-    def __init__(self, code="LMS_REQUEST_FAILED"):
+    def __init__(self, code="LMS_REQUEST_FAILED", moodle_errorcode=None):
+        self.moodle_errorcode = (
+            moodle_errorcode if moodle_errorcode in SAFE_CODES else None
+        )
         self.code = code
         self.status_code = {"LMS_AUTH_FAILED": 401, "LMS_NOT_CONNECTED": 400}.get(
             code, 502
         )
         super().__init__(code)
+
+
+def check_error(payload):
+    if not isinstance(payload, dict):
+        return
+    code = payload.get("errorcode")
+    if not (code or payload.get("exception")):
+        return
+    if not isinstance(code, str):
+        code = None
+    raise MoodleError(
+        "LMS_AUTH_FAILED" if code in AUTH_ERROR_CODES else "LMS_REQUEST_FAILED", code
+    )
 
 
 class MoodleClient:
@@ -36,8 +71,11 @@ class MoodleClient:
     async def aclose(self):
         await self.http.aclose()
 
-    def local_url(self, path):
-        url = self.base.join(path)
+    def local_url(self, path, *, relative_to=None):
+        try:
+            url = (relative_to or self.base).join(path)
+        except (ValueError, httpx.InvalidURL):
+            raise MoodleError() from None
         if url.copy_with(path="/", query=None, fragment=None) != self.base.copy_with(
             path="/"
         ):
@@ -63,6 +101,8 @@ def _ids(name, values):
 
 
 def _grade(userid, grade, feedback=None, attemptnumber=-1, workflowstate=""):
+    if not math.isfinite(grade) or grade < 0:
+        raise ValueError("Grade must be finite and non-negative")
     fields = {
         "userid": userid,
         "grade": grade,
@@ -100,24 +140,9 @@ class MoodleRestClient(MoodleClient):
             result = response.json()
         except ValueError:
             raise MoodleError() from None
-        if isinstance(result, dict):
-            if result.get("errorcode") in {
-                "invalidtoken",
-                "invalidlogin",
-                "requireloginerror",
-                "invalidsession",
-                "sessionerror",
-                "accessexception",
-            }:
-                raise MoodleError("LMS_AUTH_FAILED")
-            if (
-                result.get("exception")
-                or result.get("errorcode")
-                or result.get("warnings")
-            ):
-                raise MoodleError()
+        check_error(result)
         if function.startswith("mod_assign_save_"):
-            if result is not None and result != {} and result != []:
+            if result not in (None, {}, [], {"warnings": []}):
                 raise MoodleError()
         elif function.startswith("core_enrol_"):
             if not isinstance(result, list):
@@ -160,13 +185,13 @@ class MoodleRestClient(MoodleClient):
             target = target.copy_with(
                 path=prefix + "webservice/" + target.path[len(prefix) :]
             )
-        if not target.path.startswith(prefix + "webservice/pluginfile.php/"):
+        if target.path.startswith(prefix + "webservice/pluginfile.php/"):
+            if not self._token:
+                raise MoodleError("LMS_NOT_CONNECTED")
+            target = target.copy_set_param("token", self._token)
+        elif not target.path.startswith(prefix + "tokenpluginfile.php/"):
             raise MoodleError()
-        if not self._token:
-            raise MoodleError("LMS_NOT_CONNECTED")
-        response = await self.request(
-            "GET", target.copy_set_param("token", self._token)
-        )
+        response = await self.request("GET", target)
         if response.is_redirect:
             raise MoodleError("LMS_AUTH_FAILED")
         if (
@@ -177,10 +202,7 @@ class MoodleRestClient(MoodleClient):
                 payload = response.json()
             except ValueError:
                 raise MoodleError() from None
-            if isinstance(payload, dict) and "exception" in payload:
-                if payload.get("errorcode") == "invalidtoken":
-                    raise MoodleError("LMS_AUTH_FAILED")
-                raise MoodleError()
+            check_error(payload)
         return response.content
 
     async def save_grade(

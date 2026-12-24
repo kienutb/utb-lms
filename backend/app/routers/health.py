@@ -1,7 +1,9 @@
 import json
+import logging
 from threading import Lock
 from typing import Annotated
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -19,10 +21,19 @@ _keys = ("gemini_api_key", "openai_api_key")
 def _read():
     path = settings.data_dir / "ai.enc"
     if path.exists():
-        return AISettings.model_validate_json(
-            security.decrypt(path.read_text(encoding="ascii"))
-        )
-    return AISettings()
+        try:
+            return AISettings.model_validate_json(
+                security.decrypt(path.read_text(encoding="ascii"))
+            )
+        except InvalidToken:
+            logging.getLogger(__name__).warning(
+                "AI settings cannot be decrypted; using defaults"
+            )
+    return AISettings(
+        provider=settings.ai_default_provider,
+        rounding_step=settings.ai_default_rounding_step,
+        concurrency=settings.ai_max_concurrency,
+    )
 
 
 def load_ai_settings():
@@ -36,8 +47,12 @@ def load_ai_settings():
 def _public(config):
     accurate = config.quality == "accurate"
     result = config.model_dump(exclude=set(_keys))
-    result["gemini_model"] = "gemini-2.5-pro" if accurate else "gemini-2.5-flash"
-    result["openai_model"] = "gpt-4o" if accurate else "gpt-4o-mini"
+    result["gemini_model"] = (
+        settings.gemini_model_accurate if accurate else settings.gemini_model_fast
+    )
+    result["openai_model"] = (
+        settings.openai_model_accurate if accurate else settings.openai_model_fast
+    )
     for name in _keys:
         secret = getattr(config, name)
         value = secret.get_secret_value() if secret else ""
@@ -76,7 +91,6 @@ def update_settings(update: AISettings) -> ApiResponse[dict]:
             if secret:
                 data[key] = secret.get_secret_value()
         path = settings.data_dir / "ai.enc"
-        temp = path.with_suffix(".tmp")
-        temp.write_text(security.encrypt(json.dumps(data)), encoding="ascii")
-        temp.replace(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        security.private_write(path, security.encrypt(json.dumps(data)).encode("ascii"))
         return get_settings()

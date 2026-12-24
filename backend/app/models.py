@@ -137,7 +137,7 @@ class Submission(Base):
     assignment_id = Column(
         Integer, ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False
     )
-    student_id = Column(Integer, ForeignKey("students.id"))
+    student_id = Column(Integer, ForeignKey("students.id", ondelete="SET NULL"))
     moodle_submission_id = Column(Integer)
     attempt_number = Column(Integer, server_default=text("0"))
     submission_type = Column(Text, nullable=False)
@@ -149,7 +149,9 @@ class Submission(Base):
     final_grade = Column(REAL)
     final_feedback = Column(Text)
     grade_status = Column(Text, server_default="ungraded")
-    photo_batch_id = Column(Integer, ForeignKey("photo_batches.id"))
+    photo_batch_id = Column(
+        Integer, ForeignKey("photo_batches.id", ondelete="SET NULL")
+    )
     match_confidence = Column(Text)
     created_at = Column(Text, nullable=False, default=utc_now)
     updated_at = Column(Text, nullable=False, default=utc_now, onupdate=utc_now)

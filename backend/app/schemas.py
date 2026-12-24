@@ -63,6 +63,6 @@ class AISettings(BaseModel):
     provider: Literal["auto", "gemini", "openai"] = "auto"
     quality: Literal["fast", "accurate"] = "fast"
     rounding_step: Literal[0, 0.25, 0.5] = 0.25
-    concurrency: int = Field(default=3, ge=1)
+    concurrency: int = Field(default=3, ge=1, le=10)
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None

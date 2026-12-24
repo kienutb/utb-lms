@@ -94,3 +94,73 @@ def test_fernet(client, monkeypatch):
     )
     with pytest.raises(InvalidToken):
         security.decrypt(encrypted)
+
+
+def test_nullable_submission_links(client):
+    from app.models import Assignment, Course, PhotoBatch, Student, Submission
+
+    with db.SessionLocal() as session:
+        session.add(Course(id=1, shortname="X", fullname="Mock", source="offline"))
+        session.flush()
+        session.add_all(
+            [
+                Student(
+                    id=1,
+                    course_id=1,
+                    mssv="2023a0001",
+                    full_name="Nguyễn Văn A",
+                    normalized_name="nguyễn văn a",
+                ),
+                Assignment(id=1, course_id=1, title="Test", source="photo_local"),
+                PhotoBatch(id=1, course_id=1, title="Batch"),
+            ]
+        )
+        session.flush()
+        session.add(
+            Submission(
+                id=1,
+                assignment_id=1,
+                student_id=1,
+                photo_batch_id=1,
+                submission_type="photo_essay",
+                status="submitted",
+            )
+        )
+        session.flush()
+        for model in (Student, PhotoBatch):
+            session.delete(session.get(model, 1))
+        session.commit()
+        row = session.get(Submission, 1)
+        assert row.student_id is None and row.photo_batch_id is None
+
+
+def test_key_rotation_and_defaults(client, monkeypatch):
+    from pydantic import SecretStr
+
+    url = "/api/v1/settings/ai"
+    monkeypatch.setattr(settings, "data_dir", settings.data_dir / "new")
+    monkeypatch.setattr(settings, "ai_default_provider", "openai")
+    monkeypatch.setattr(settings, "ai_max_concurrency", 7)
+    monkeypatch.setattr(settings, "openai_model_fast", "test-model")
+    monkeypatch.setattr(settings, "ai_default_rounding_step", 0.5)
+    monkeypatch.setattr(
+        settings, "app_secret_key", SecretStr(Fernet.generate_key().decode())
+    )
+    assert client.put(url, json={"gemini_api_key": "mock-secret"}).status_code == 200
+    monkeypatch.setattr(
+        settings, "app_secret_key", SecretStr(Fernet.generate_key().decode())
+    )
+    assert client.get("/api/v1/health").status_code == 200
+    data = client.get(url).json()["data"]
+    assert data["provider"] == "openai" and data["openai_model"] == "test-model"
+    assert data["concurrency"] == 7 and data["rounding_step"] == 0.5
+    assert data["gemini_api_key_masked"] is None
+    assert client.put(url, json={"concurrency": 11}).status_code == 422
+    assert client.put(url, json={"concurrency": 10}).json()["data"]["concurrency"] == 10
+
+
+def test_exclusive_write(client):
+    path = settings.data_dir / ".secret.key"
+    security.private_write(path, b"first", exclusive=True)
+    security.private_write(path, b"second", exclusive=True)
+    assert path.read_bytes() == b"first"
