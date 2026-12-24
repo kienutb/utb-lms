@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@theme {
+  --color-utb-50: #eff6ff;
+  --color-utb-100: #dbeafe;
+  --color-utb-500: #2563eb;
+  --color-utb-600: #1d4ed8;
+  --color-utb-700: #1e40af;
+  --color-utb-900: #1e3a8a;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+}
